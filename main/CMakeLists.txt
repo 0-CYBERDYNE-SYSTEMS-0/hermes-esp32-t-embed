@@ -43,7 +43,10 @@ if(IDF_TARGET STREQUAL "esp32s3")
     endif()
     if(CONFIG_ESP_SDR_T_EMBED_UI)
         list(APPEND sources "${target_dir}/t_embed_ui.c"
-                            "${target_dir}/t_embed_gesture.c")
+                            "${target_dir}/t_embed_gesture.c"
+                            "${target_dir}/t_embed_font.c"
+                            "${target_dir}/t_embed_viz.c"
+                            "${target_dir}/t_embed_scenes.c")
     endif()
     if(ESP_SDR_T_EMBED_APPS)
         if(NOT CONFIG_ESP_SDR_T_EMBED_UI)

@@ -26,6 +26,7 @@ typedef struct {
     unsigned step_mhz;
     unsigned nfft;
     uint32_t screen_frames;
+    uint32_t viz_frame_us;   /* duration of the last instrument-view frame, us */
     uint32_t rf_frames;
     uint32_t ffts;
     uint32_t bin_checksum;

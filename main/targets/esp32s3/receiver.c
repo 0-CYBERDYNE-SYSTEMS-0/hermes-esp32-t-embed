@@ -552,6 +552,15 @@ static void handle_command(char *line) {
         reply(answer);
         return;
     }
+    if (!strcmp(line, "VIZ?")) {
+        /* Duration of the last instrument-view frame, microseconds. */
+        t_embed_ui_stats_t s;
+        t_embed_ui_get_stats(&s);
+        char answer[32];
+        snprintf(answer, sizeof(answer), "VIZ %" PRIu32 "\n", s.viz_frame_us);
+        reply(answer);
+        return;
+    }
     if (!strcmp(line, "HUNT?")) {
         if (!reply_scratch) { reply("ERR mem\n"); return; }
         t_embed_ui_hunt_json(reply_scratch, REPLY_SCRATCH_CAP);

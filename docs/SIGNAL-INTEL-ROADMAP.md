@@ -47,7 +47,7 @@ What only this device can do at 2.4 GHz is worth a lot:
 3. **Ring capture** (`RINGCAP`): gapless raw IQ larger than the one-shot buffer.
 4. **Host toolkit** (`host/rfkit`): timestamped JSONL, spike tables, HTML
    report, session diffing ("which signals followed me").
-5. **Field UI**: HUNT / TRACK / COMPARE / SPECTRUM / LOG / INFO, one-press view
+5. **Field UI**: DIAL / RADAR / LADDER / BLOOM / SPECTRUM / TIMELINE / INFO, one-press view
    cycle, machine-readable CLI for every screen.
 
 The gaps below are all additive; none require rewriting the acquisition path.

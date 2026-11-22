@@ -9,7 +9,7 @@ timestamped logs, top-spike tables, and an HTML report.
 The device runs the `t-embed` launcher build from this repo's CI
 (`firmware-t-embed` artifact): knob-driven launcher (ESP-SDR / USB MICROPHONE /
 HERMES). ESP-SDR opens on the HUNT screen; knob press cycles views (HUNT /
-TRACK / COMPARE / SPECTRUM / LOG / INFO), hold opens the menu. The USB serial
+DIAL / RADAR / LADDER / BLOOM / SPECTRUM / TIMELINE / INFO), hold opens the menu. The USB serial
 CLI answers regardless of what's on glass (`HUNT?`, `LOG?`, `BASELINE
 SAVE|CLEAR`). The INFO screen shows the exact git SHA of the running build.
 

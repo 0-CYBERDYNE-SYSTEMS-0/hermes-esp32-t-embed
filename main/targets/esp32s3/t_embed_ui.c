@@ -2,6 +2,9 @@
 #include "t_embed_ui.h"
 #include "t_embed_gesture.h"
 #include "threat.h"
+#include "t_embed_font.h"
+#include "t_embed_scenes.h"
+#include "t_embed_viz.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -50,12 +53,6 @@
 #define RGB565_COLOR(r, g, b) \
     (uint16_t)((((r) & 0xf8u) << 8) | (((g) & 0xfcu) << 3) | ((b) >> 3))
 
-typedef struct {
-    uint8_t level;
-    uint8_t red;
-    uint8_t green;
-    uint8_t blue;
-} waterfall_color_stop_t;
 
 static spi_device_handle_t lcd;
 static uint8_t *waterfall; /* PSRAM history; transferred through internal DMA strips */
@@ -119,25 +116,17 @@ static const uint16_t COLOR_DIM = RGB565_COLOR(107, 120, 163);
 static const uint16_t COLOR_ACCENT = RGB565_COLOR(125, 207, 255);
 static const uint16_t COLOR_PEAK = RGB565_COLOR(255, 158, 100);
 static const uint16_t COLOR_MUTE = RGB565_COLOR(190, 78, 98);
-static const uint16_t COLOR_GREEN = RGB565_COLOR(61, 220, 132);
-static const uint16_t COLOR_AMBER = RGB565_COLOR(255, 178, 36);
 static const uint16_t COLOR_RED = RGB565_COLOR(255, 77, 94);
-static const waterfall_color_stop_t WATERFALL_COLORS[] = {
-    { 0,   13,  16,  30 },
-    { 64,  39,  52,  94 },
-    { 128, 106, 82,  170 },
-    { 192, 58,  153, 186 },
-    { 255, 238, 151, 98 },
-};
 
 /* --------------------------- tracker-hunt triage --------------------------- */
-#define HUNT_SCREEN_HUNT 0u
-#define HUNT_SCREEN_TRACK 1u
-#define HUNT_SCREEN_COMPARE 2u
-#define HUNT_SCREEN_SPECTRUM 3u
-#define HUNT_SCREEN_LOG 4u
-#define HUNT_SCREEN_INFO 5u
-#define HUNT_SCREEN_COUNT 6u
+#define VIEW_DIAL 0u
+#define VIEW_RADAR 1u
+#define VIEW_LADDER 2u
+#define VIEW_BLOOM 3u
+#define VIEW_SPECTRUM 4u
+#define VIEW_TIMELINE 5u
+#define VIEW_INFO 6u
+#define VIEW_COUNT 7u
 #define HUNT_LOG_CAP 12u
 #define HUNT_NVS_NS "hunt"
 
@@ -151,15 +140,15 @@ typedef struct {
 
 static threat_state_t hunt;
 static threat_log_t hunt_log;
-static unsigned hunt_screen = HUNT_SCREEN_HUNT;
+static unsigned hunt_screen = VIEW_DIAL;
+static uint16_t *viz_fb;          /* PSRAM framebuffer, host-order RGB565 */
+static unsigned viz_drawn_view = VIEW_COUNT; /* view the buffer last held */
 static uint32_t hunt_changed_seen;
 static uint32_t hunt_last_draw_us;
 static uint8_t hunt_logged_level[THREAT_TRACKED];
 static bool hunt_base_suppressed; /* explicit CLEAR ends auto-baselining */
 static bool hunt_base_auto;       /* the current baseline was auto-recorded */
 static int hunt_target_idx = -1;  /* pinned target slot; -1 = auto */
-static uint8_t track_hist[64];    /* TRACK sparkline of the target needle */
-static unsigned track_hist_i;
 static volatile uint32_t key_latch;
 static t_embed_ui_event_hook_t event_hook;
 
@@ -207,11 +196,6 @@ static void hunt_nvs_load_baseline(void) {
     nvs_close(h);
 }
 
-static uint16_t hunt_level_color(uint8_t level) {
-    return level >= THREAT_LEVEL_CONCERN ? COLOR_RED
-         : level >= THREAT_LEVEL_WATCH ? COLOR_AMBER : COLOR_GREEN;
-}
-
 static const char *hunt_level_word(uint8_t level) {
     return level >= THREAT_LEVEL_CONCERN ? "CONCERN"
          : level >= THREAT_LEVEL_WATCH ? "WATCH" : "AMBIENT";
@@ -220,10 +204,6 @@ static const char *hunt_level_word(uint8_t level) {
 static inline void pixel_be(uint8_t *where, uint16_t color) {
     where[0] = (uint8_t)(color >> 8);
     where[1] = (uint8_t)color;
-}
-
-static uint16_t rgb565(unsigned r, unsigned g, unsigned b) {
-    return (uint16_t)(((r & 0xf8u) << 8) | ((g & 0xfcu) << 3) | (b >> 3));
 }
 
 static void record_failure(void) {
@@ -235,21 +215,7 @@ static void record_ui_result(esp_err_t result) {
 }
 
 static uint16_t power_color(unsigned level) {
-    if (level > 255u) level = 255u;
-    const unsigned stop_count = sizeof(WATERFALL_COLORS) / sizeof(WATERFALL_COLORS[0]);
-    for (unsigned i = 0; i + 1u < stop_count; i++) {
-        const waterfall_color_stop_t *low = &WATERFALL_COLORS[i];
-        const waterfall_color_stop_t *high = &WATERFALL_COLORS[i + 1u];
-        if (level > high->level) continue;
-        unsigned width = (unsigned)high->level - low->level;
-        unsigned offset = level - low->level;
-        int red = (int)low->red + ((int)high->red - low->red) * (int)offset / (int)width;
-        int green = (int)low->green + ((int)high->green - low->green) * (int)offset / (int)width;
-        int blue = (int)low->blue + ((int)high->blue - low->blue) * (int)offset / (int)width;
-        return rgb565((unsigned)red, (unsigned)green, (unsigned)blue);
-    }
-    const waterfall_color_stop_t *last = &WATERFALL_COLORS[stop_count - 1u];
-    return rgb565(last->red, last->green, last->blue);
+    return viz_ramp(level > 255u ? 255u : (uint8_t)level);
 }
 
 static esp_err_t tx_raw(const void *data, size_t size, bool data_mode) {
@@ -373,52 +339,13 @@ void t_embed_ui_invalidate_overlays(void) {
     prompt_overlay_valid = false;
 }
 
-static void glyph(char c, uint8_t out[5]) {
-    /* Five-column, seven-row font. Only uppercase UI labels and numerals are
-     * needed, which keeps the firmware independent of a font component. */
-    static const uint8_t digits[10][5] = {
-        {0x3e,0x51,0x49,0x45,0x3e},{0x00,0x42,0x7f,0x40,0x00},
-        {0x42,0x61,0x51,0x49,0x46},{0x21,0x41,0x45,0x4b,0x31},
-        {0x18,0x14,0x12,0x7f,0x10},{0x27,0x45,0x45,0x45,0x39},
-        {0x3c,0x4a,0x49,0x49,0x30},{0x01,0x71,0x09,0x05,0x03},
-        {0x36,0x49,0x49,0x49,0x36},{0x06,0x49,0x49,0x29,0x1e}
-    };
-    static const uint8_t letters[26][5] = {
-        {0x7e,0x11,0x11,0x11,0x7e},{0x7f,0x49,0x49,0x49,0x36},
-        {0x3e,0x41,0x41,0x41,0x22},{0x7f,0x41,0x41,0x22,0x1c},
-        {0x7f,0x49,0x49,0x49,0x41},{0x7f,0x09,0x09,0x09,0x01},
-        {0x3e,0x41,0x49,0x49,0x7a},{0x7f,0x08,0x08,0x08,0x7f},
-        {0x00,0x41,0x7f,0x41,0x00},{0x20,0x40,0x41,0x3f,0x01},
-        {0x7f,0x08,0x14,0x22,0x41},{0x7f,0x40,0x40,0x40,0x40},
-        {0x7f,0x02,0x0c,0x02,0x7f},{0x7f,0x04,0x08,0x10,0x7f},
-        {0x3e,0x41,0x41,0x41,0x3e},{0x7f,0x09,0x09,0x09,0x06},
-        {0x3e,0x41,0x51,0x21,0x5e},{0x7f,0x09,0x19,0x29,0x46},
-        {0x46,0x49,0x49,0x49,0x31},{0x01,0x01,0x7f,0x01,0x01},
-        {0x3f,0x40,0x40,0x40,0x3f},{0x1f,0x20,0x40,0x20,0x1f},
-        {0x3f,0x40,0x38,0x40,0x3f},{0x63,0x14,0x08,0x14,0x63},
-        {0x07,0x08,0x70,0x08,0x07},{0x61,0x51,0x49,0x45,0x43}
-    };
-    memset(out, 0, 5);
-    if (c >= '0' && c <= '9') memcpy(out, digits[c - '0'], 5);
-    else if (c >= 'A' && c <= 'Z') memcpy(out, letters[c - 'A'], 5);
-    else if (c == '-') { out[1] = out[2] = out[3] = 0x08; }
-    else if (c == '=') { out[1] = out[2] = out[3] = 0x14; }
-    else if (c == '.') { out[2] = 0x60; }
-    else if (c == ',') { out[2] = 0x60; out[3] = 0x40; }
-    else if (c == ':') { out[2] = 0x36; }
-    else if (c == '!') { out[2] = 0x5f; }
-    else if (c == '?') { out[0] = 0x02; out[1] = 0x01; out[2] = 0x51; out[3] = 0x09; out[4] = 0x06; }
-    else if (c == '/') { out[0] = 0x40; out[1] = 0x30; out[2] = 0x0c; out[3] = 0x03; out[4] = 0x01; }
-    else if (c == '\'') { out[2] = 0x07; }
-}
-
 static void put_text_scanline(int x, unsigned text_y, unsigned screen_y,
                               const char *text, uint16_t color) {
     if (screen_y < text_y || screen_y >= text_y + 7u) return;
     unsigned row = screen_y - text_y;
     while (*text && x + 5 < (int)LCD_W) {
         uint8_t cols[5];
-        glyph(*text++, cols);
+        font_glyph(*text++, cols);
         for (unsigned col = 0; col < 5; col++) {
             if (cols[col] & (1u << row)) pixel_be(line + 2u * (unsigned)(x + (int)col), color);
         }
@@ -578,7 +505,7 @@ static void put_text_scanline_scaled(int x, unsigned text_y, unsigned screen_y,
     unsigned row = (screen_y - text_y) / scale;
     while (*text && x + (int)(5u * scale) <= (int)LCD_W) {
         uint8_t cols[5];
-        glyph(*text++, cols);
+        font_glyph(*text++, cols);
         for (unsigned col = 0; col < 5; col++) {
             if (cols[col] & (1u << row)) {
                 for (unsigned dx = 0; dx < scale; dx++) {
@@ -1029,7 +956,10 @@ bool t_embed_ui_init(unsigned initial_frequency_mhz) {
     frame_flush_suppressed = false;
     threat_init(&hunt);
     hunt_nvs_load_baseline();
-    hunt_screen = HUNT_SCREEN_HUNT;
+    viz_fb = heap_caps_malloc(VIZ_W * VIZ_H * sizeof(uint16_t),
+                              MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!viz_fb) record_failure();
+    hunt_screen = viz_fb ? VIEW_DIAL : VIEW_SPECTRUM;
     /* Latch encoder-key presses so taps inside a blocking capture window are
      * not lost; degrades silently to level polling if the service is taken. */
     if (gpio_install_isr_service(0) == ESP_OK) {
@@ -1096,42 +1026,6 @@ void t_embed_ui_render_launcher(unsigned selection) {
     }
 }
 
-static const char *hunt_screen_name(unsigned s) {
-    static const char *const names[HUNT_SCREEN_COUNT] = {
-        "HUNT", "TRACK", "COMPARE", "SPECTRUM", "LOG", "INFO"
-    };
-    return names[s % HUNT_SCREEN_COUNT];
-}
-
-/* Stepped triangle trend glyph: apex up = warming, apex down = cooling. */
-static void hunt_draw_arrow(int x, int y, int8_t trend, uint16_t color) {
-    for (unsigned row = 0; row < 9u; row++) {
-        int half = trend >= 0 ? (int)row : (int)(8u - row);
-        for (int dx = -half / 2; dx <= half / 2; dx++)
-            pixel_be(line + 2u * (unsigned)(x + dx), color);
-    }
-}
-
-/* Shared chrome: giant tuned frequency, view name, position dots. */
-static void draw_nav_header(uint16_t freq_color) {
-    char buf[16];
-    snprintf(buf, sizeof(buf), "%u", stats.frequency_mhz);
-    for (unsigned y = 0; y < 28u; y++) {
-        for (unsigned x = 0; x < LCD_W; x++) pixel_be(line + 2u * x, COLOR_HEADER);
-        if (y == 27u) for (unsigned x = 0; x < LCD_W; x++) pixel_be(line + 2u * x, COLOR_GRID);
-        put_text_scanline_scaled(8, 3, y, buf, freq_color, 3);
-        put_text_scanline(82, 18, y, "MHZ", COLOR_DIM);
-        put_text_scanline(112, 10, y, hunt_screen_name(hunt_screen), COLOR_ACCENT);
-        for (unsigned i = 0; i < HUNT_SCREEN_COUNT; i++) {
-            unsigned dx = 248u + i * 12u;
-            if (y >= 10u && y < 18u)
-                for (unsigned x = dx; x < dx + 8u; x++)
-                    pixel_be(line + 2u * x, i == hunt_screen ? COLOR_ACCENT : COLOR_GRID);
-        }
-        record_ui_result(draw_row(y, line));
-    }
-}
-
 static void hunt_led_write(uint8_t r, uint8_t g, uint8_t b) {
     for (unsigned i = 0; i < 4u; i++) apa102_write_byte(0);
     for (unsigned i = 0; i < LED_COUNT; i++) {
@@ -1157,424 +1051,104 @@ static void hunt_led_update(uint8_t level, bool on) {
 #define HUNT_BUILD_TAG "local"
 #endif
 
-/* TRACK: one target, maximum signal. The convergence instrument. */
-static void draw_track_screen(void) {
-    char buf[44];
-    threat_track_t *t = threat_track_at(&hunt, hunt_target_idx);
-    draw_nav_header(COLOR_TEXT);
-    for (unsigned y = 28u; y < LCD_H; y++) {
-        for (unsigned x = 0; x < LCD_W; x++) pixel_be(line + 2u * x, COLOR_BG);
-        if (!t) {
-            put_text_scanline_scaled(20, 70, y, "NO TARGET YET", COLOR_DIM, 2);
-            put_text_scanline(20, 100, y, "SIGNALS LAND HERE AS THEY ARE SEEN", COLOR_DIM);
-            record_ui_result(draw_row(y, line));
-            continue;
-        }
-        int over = (int)t->ema_code - (int)hunt.floor_code;
-        int peak = (int)t->code_max - (int)hunt.floor_code;
-        if (over < 0) over = 0;
-        if (over > 80) over = 80;
-        if (peak < 0) peak = 0;
-        if (peak > 80) peak = 80;
-        snprintf(buf, sizeof(buf), "%lu.%03lu", (unsigned long)(t->khz / 1000u),
-                 (unsigned long)(t->khz % 1000u));
-        put_text_scanline_scaled(8, 32, y, buf, hunt_level_color(t->level), 3);
-        put_text_scanline(196, 32, y, hunt_level_word(t->level), hunt_level_color(t->level));
-        if (t->reason & THREAT_REASON_NEW) snprintf(buf, sizeof(buf), "NEW SIGNAL");
-        else if (t->periodic) snprintf(buf, sizeof(buf), "BEACON %u.%02uS", t->period_cs / 100u, t->period_cs % 100u);
-        else snprintf(buf, sizeof(buf), "KNOWN TRACK");
-        put_text_scanline(196, 44, y, buf, COLOR_DIM);
-        hunt_draw_arrow(300, 32, t->trend,
-                        t->trend > 0 ? COLOR_RED : t->trend < 0 ? COLOR_GREEN : COLOR_DIM);
-        /* giant live level bar */
-        if (y >= 66u && y < 102u) {
-            for (unsigned x = 8u; x < 312u; x++) pixel_be(line + 2u * x, COLOR_HEADER);
-            unsigned fill = 8u + (unsigned)over * 303u / 80u;
-            for (unsigned x = 8u; x < fill; x++) {
-                uint16_t c = x < 109u ? COLOR_GREEN : x < 210u ? COLOR_AMBER : COLOR_RED;
-                for (unsigned yy = 70u; yy < 98u; yy++)
-                    if (y == yy) pixel_be(line + 2u * x, c);
-            }
-            if (y >= 68u && y < 100u) {
-                unsigned gx = 8u + (unsigned)peak * 303u / 80u;
-                for (unsigned yy = 68u; yy < 100u; yy += 4u)
-                    if (y == yy) pixel_be(line + 2u * gx, COLOR_TEXT);
+/* Instrument views: scenes render into viz_fb, which is flushed in strips. */
+static const char *const VIEW_NAMES[VIEW_COUNT] = {
+    "DIAL", "RADAR", "LADDER", "BLOOM", "SPECTRUM", "TIMELINE", "INFO"
+};
+
+#define VIZ_FRAME_GAP_US 100000u
+
+/* viz_fb is host-order; the panel wants big-endian bytes, so swap while copying. */
+static esp_err_t viz_flush(const uint16_t *fb) {
+    for (unsigned y = 0; y < VIZ_H;) {
+        unsigned rows = VIZ_H - y;
+        if (rows > STRIP_ROWS) rows = STRIP_ROWS;
+        for (unsigned r = 0; r < rows; r++) {
+            const uint16_t *src = fb + (y + r) * VIZ_W;
+            uint8_t *dst = dma_strip + r * LCD_ROW_BYTES;
+            for (unsigned x = 0; x < VIZ_W; x++) {
+                dst[2u * x] = (uint8_t)(src[x] >> 8);
+                dst[2u * x + 1u] = (uint8_t)src[x];
             }
         }
-        put_text_scanline(8, 104, y, "COLD", COLOR_DIM);
-        put_text_scanline(284, 104, y, "HOT", COLOR_DIM);
-        snprintf(buf, sizeof(buf), "LIVE %ddB  PEAK %ddB  DUTY %u%%",
-                 over / 2, peak / 2, t->duty_pct);
-        put_text_scanline(8, 116, y, buf, COLOR_TEXT);
-        /* 25 s strength history */
-        if (y >= 128u && y < 152u) {
-            for (unsigned x = 8u; x < 248u; x++) pixel_be(line + 2u * x, COLOR_HEADER);
-            for (unsigned i = 0; i < 64u; i++) {
-                unsigned s = track_hist[(track_hist_i + i) % 64u];
-                unsigned x = 8u + i * 3u + 2u;
-                unsigned h = s * 23u / 80u;
-                if (y >= 151u - h && y < 151u)
-                    pixel_be(line + 2u * x, hunt_level_color(t->level));
-            }
-        }
-        put_text_scanline(258, 132, y, t->trend > 0 ? "WARMER" : t->trend < 0 ? "COOLER" : "STEADY",
-                          t->trend > 0 ? COLOR_RED : t->trend < 0 ? COLOR_GREEN : COLOR_DIM);
-        if (y >= 154u) {
-            for (unsigned x = 0; x < LCD_W; x++) pixel_be(line + 2u * x, COLOR_HEADER);
-            put_text_scanline(8, 159, y, "GHOST LINE = PEAK HELD", COLOR_DIM);
-            put_text_scanline(196, 159, y, hunt_target_idx >= 0 ? "TARGET PINNED" : "TARGET AUTO",
-                              hunt_target_idx >= 0 ? COLOR_ACCENT : COLOR_DIM);
-        }
-        record_ui_result(draw_row(y, line));
+        esp_err_t err = write_window(0, y, LCD_W, rows, dma_strip, rows * LCD_ROW_BYTES);
+        if (err != ESP_OK) return err;
+        y += rows;
     }
+    return ESP_OK;
 }
 
-/* INFO: the trust screen — build identity + telemetry. */
-static void draw_info_screen(void) {
-    char buf[48];
-    draw_nav_header(COLOR_TEXT);
-    unsigned used_n = 0;
-    for (unsigned i = 0; i < THREAT_TRACKED; i++) used_n += hunt.track[i].used ? 1u : 0u;
-    for (unsigned y = 28u; y < LCD_H; y++) {
-        for (unsigned x = 0; x < LCD_W; x++) pixel_be(line + 2u * x, COLOR_BG);
-        put_text_scanline(8, 34, y, "BUILD", COLOR_DIM);
-        put_text_scanline(68, 34, y, HUNT_BUILD_TAG, COLOR_ACCENT);
-        snprintf(buf, sizeof(buf), "UP %lus   CAPTURES %lu",
-                 (unsigned long)(esp_timer_get_time() / 1000000), (unsigned long)hunt.frames);
-        put_text_scanline(8, 52, y, buf, COLOR_TEXT);
-        snprintf(buf, sizeof(buf), "TRACKS %u  FLOOR %d  HEAP %uK",
-                 used_n, (int)hunt.floor_code,
-                 (unsigned)(heap_caps_get_free_size(MALLOC_CAP_8BIT) / 1024u));
-        put_text_scanline(8, 66, y, buf, COLOR_TEXT);
-        snprintf(buf, sizeof(buf), "BASE %s   FLAGS %u",
-                 !hunt.baseline_valid ? "OFF" : hunt_base_auto ? "AUTO" : "SET", hunt_log.n);
-        put_text_scanline(8, 80, y, buf, COLOR_TEXT);
-        put_text_scanline_scaled(8, 96, y, "T-EMBED ESP-SDR", COLOR_DIM, 2);
-        put_text_scanline(8, 120, y, "BAND 2196-2806 MHZ  2.4GHZ ONLY", COLOR_DIM);
-        if (y >= 154u) {
-            for (unsigned x = 0; x < LCD_W; x++) pixel_be(line + 2u * x, COLOR_HEADER);
-            put_text_scanline(8, 159, y, "TURN TUNE PRESS VIEW HOLD MENU", COLOR_DIM);
-        }
-        record_ui_result(draw_row(y, line));
-    }
-}
-
-/* Top track = strongest verdict, then strongest signal. */
-static const threat_track_t *hunt_top_track(void) {
-    const threat_track_t *best = NULL;
-    for (unsigned i = 0; i < THREAT_TRACKED; i++) {
-        const threat_track_t *t = &hunt.track[i];
-        if (!t->used) continue;
-        if (!best || t->level > best->level ||
-            (t->level == best->level && t->code_max > best->code_max))
-            best = t;
-    }
-    return best;
-}
-
-static void hunt_reason_text(const threat_track_t *t, char *out, size_t cap) {
-    out[0] = '\0';
-    if (t->reason & THREAT_REASON_NEW) snprintf(out, cap, "NEW");
-    else if (t->reason & THREAT_REASON_PERIODIC) {
-        snprintf(out, cap, "BEACON %u.%02uS", t->period_cs / 100u, t->period_cs % 100u);
-    } else if (t->reason & THREAT_REASON_STEADY) snprintf(out, cap, "STEADY");
-    else if (t->reason & THREAT_REASON_STRONG) snprintf(out, cap, "STRONG");
-    else snprintf(out, cap, "AMBIENT");
-}
-
-static void draw_hunt_screen(void) {
-    /* Once a baseline exists the verdict is RELATIVE to it: the screen answers
-     * "anything new?" instead of re-flagging the known world every refresh. */
-    unsigned new_n = 0, tracked_n = 0;
-    uint8_t new_level = 0;
-    const threat_track_t *new_top = NULL;
-    for (unsigned i = 0; i < THREAT_TRACKED; i++) {
-        const threat_track_t *t = &hunt.track[i];
-        if (!t->used) continue;
-        tracked_n++;
-        if (!(t->reason & THREAT_REASON_NEW)) continue;
-        new_n++;
-        if (t->level > new_level) new_level = t->level;
-        if (!new_top || t->level > new_top->level ||
-            (t->level == new_top->level && t->code_max > new_top->code_max))
-            new_top = t;
-    }
-    bool rel = hunt.baseline_valid != 0;
-    uint8_t shown = rel ? (new_n ? new_level : THREAT_LEVEL_AMBIENT) : hunt.verdict;
-    const threat_track_t *top = rel && new_top ? new_top : hunt_top_track();
-    uint16_t top_color = (rel && top && !(top->reason & THREAT_REASON_NEW))
-                             ? COLOR_DIM : hunt_level_color(shown);
-    char buf[40];
-    static bool pulse;
-    pulse = !pulse;
-    draw_nav_header(shown >= THREAT_LEVEL_CONCERN ? COLOR_RED
-                    : shown >= THREAT_LEVEL_WATCH ? COLOR_AMBER : COLOR_TEXT);
-    for (unsigned y = 28u; y < LCD_H; y++) {
-        for (unsigned x = 0; x < LCD_W; x++) pixel_be(line + 2u * x, COLOR_BG);
-        /* verdict band */
-        if (y < 58u) {
-            for (unsigned x = 0; x < LCD_W; x++)
-                pixel_be(line + 2u * x, COLOR_HEADER);
-            uint16_t vc = hunt_level_color(shown);
-            bool lit = !(shown >= THREAT_LEVEL_CONCERN && !pulse);
-            for (unsigned x = 0; x < 8u; x++)
-                pixel_be(line + 2u * x, lit ? vc : COLOR_GRID);
-            if (lit && shown >= THREAT_LEVEL_CONCERN)
-                for (unsigned x = 8u; x < LCD_W; x += 2u)
-                    pixel_be(line + 2u * x, COLOR_GRID);
-        }
-        /* verdict */
-        if (rel && !new_n) {
-            put_text_scanline_scaled(8, 28, y, "CLEAR", COLOR_GREEN, 2);
-            put_text_scanline(130, 32, y, "NOTHING NEW SINCE BASELINE", COLOR_GREEN);
-        } else {
-            put_text_scanline_scaled(8, 28, y, hunt_level_word(shown),
-                                     hunt_level_color(shown), 2);
-            if (rel) {
-                snprintf(buf, sizeof(buf), "%u NEW OF %u TRACKED", new_n, tracked_n);
-                put_text_scanline(190, 32, y, buf, hunt_level_color(shown));
-            } else if (hunt.frames < HUNT_AUTO_BASE_FRAMES) {
-                snprintf(buf, sizeof(buf), "BASE IN %us",
-                         (unsigned)((HUNT_AUTO_BASE_FRAMES - hunt.frames) / 10u));
-                put_text_scanline(190, 32, y, buf, COLOR_AMBER);
-            } else {
-                snprintf(buf, sizeof(buf), "C%u W%u P%u", hunt.concern_n,
-                         hunt.watch_n, hunt.periodic_n);
-                put_text_scanline(190, 32, y, buf, COLOR_DIM);
-            }
-        }
-        /* meter */
-        if (y >= 56u && y < 66u) {
-            for (unsigned x = 8u; x < 312u; x++) {
-                uint16_t seg = x < 109u ? COLOR_GREEN : x < 210u ? COLOR_AMBER : COLOR_RED;
-                pixel_be(line + 2u * x, seg);
-            }
-            unsigned needle = shown >= THREAT_LEVEL_CONCERN ? 264u
-                            : shown >= THREAT_LEVEL_WATCH ? 164u : 64u;
-            for (unsigned x = needle - 1u; x <= needle + 1u; x++)
-                pixel_be(line + 2u * x, COLOR_TEXT);
-        }
-        put_text_scanline(8, 68, y, "CLEAN", COLOR_DIM);
-        put_text_scanline(138, 68, y, "WATCH", COLOR_DIM);
-        put_text_scanline(252, 68, y, "CONCERN", COLOR_DIM);
-        /* top-signal card */
-        if (y >= 82u && y < 122u) {
-            for (unsigned x = 8u; x < 312u; x++)
-                pixel_be(line + 2u * x, y == 82u || y == 121u ? COLOR_GRID : COLOR_HEADER);
-        }
-        put_text_scanline(14, 87, y, rel ? (new_top ? "NEW SIGNAL" : "TOP KNOWN") : "TOP SIGNAL",
-                          new_top ? COLOR_RED : COLOR_DIM);
-        if (top) {
-            snprintf(buf, sizeof(buf), "%lu.%03lu", (unsigned long)(top->khz / 1000u),
-                     (unsigned long)(top->khz % 1000u));
-            put_text_scanline_scaled(14, 95, y, buf, top_color, 2);
-            put_text_scanline(14, 113, y, "MHZ", COLOR_DIM);
-            put_text_scanline(52, 113, y, hunt_level_word(top->level), top_color);
-            snprintf(buf, sizeof(buf), "DUTY %u%%", top->duty_pct);
-            put_text_scanline(130, 113, y, buf, COLOR_DIM);
-            hunt_reason_text(top, buf, sizeof(buf));
-            put_text_scanline(216, 113, y, buf, top_color);
-            put_text_scanline_scaled(150, 95, y, top->duty_pct >= 80u ? "FOLLOWS?"
-                                     : top->periodic ? "BEACON" : "",
-                                     COLOR_DIM, 2);
-        } else {
-            put_text_scanline(14, 95, y, "NO SIGNALS YET", COLOR_DIM);
-        }
-        /* hot/cold: ghost = peak held, live = needle */
-        if (y >= 128u && y < 136u) {
-            for (unsigned x = 8u; x < 312u; x++)
-                pixel_be(line + 2u * x, power_color((x - 8u) * 255u / 303u));
-            threat_track_t *tg = threat_track_at(&hunt, hunt_target_idx);
-            if (tg) {
-                int p = tg->code_max - hunt.floor_code;
-                int l = tg->ema_code - hunt.floor_code;
-                if (p < 0) p = 0;
-                if (p > 80) p = 80;
-                if (l < 0) l = 0;
-                if (l > 80) l = 80;
-                unsigned gx = 8u + (unsigned)p * 303u / 80u;
-                unsigned lx = 8u + (unsigned)l * 303u / 80u;
-                for (unsigned yy = 128u; yy < 136u; yy += 2u)
-                    if (y == yy) pixel_be(line + 2u * gx, COLOR_TEXT);
-                if (y >= 129u && y < 135u)
-                    for (unsigned xx = lx - 1u; xx <= lx + 1u; xx++)
-                        pixel_be(line + 2u * xx, COLOR_ACCENT);
-            }
-        }
-        put_text_scanline(8, 138, y, "COLD", COLOR_DIM);
-        put_text_scanline(284, 138, y, "HOT", COLOR_DIM);
-        /* footer */
-        if (y >= 150u) {
-            for (unsigned x = 0; x < LCD_W; x++) pixel_be(line + 2u * x, COLOR_HEADER);
-            put_text_scanline(8, 155, y, "TURN TUNE PRESS VIEW HOLD MENU", COLOR_DIM);
-            put_text_scanline(222, 155, y,
-                              !hunt.baseline_valid ? "BASE OFF"
-                              : hunt_base_auto ? "BASE AUTO" : "BASE SET",
-                              hunt.baseline_valid ? COLOR_GREEN : COLOR_DIM);
-        }
-        record_ui_result(draw_row(y, line));
-    }
-}
-
-static void draw_compare_screen(void) {
-    char buf[40];
-    unsigned order[THREAT_TRACKED], n = 0, cmp_new = 0, cmp_known = 0;
-    for (unsigned i = 0; i < THREAT_TRACKED; i++) {
-        if (!hunt.track[i].used) continue;
-        order[n++] = i;
-        if (hunt.track[i].reason & THREAT_REASON_NEW) cmp_new++;
-        else cmp_known++;
-    }
-    for (unsigned a = 0; a + 1u < n; a++)
-        for (unsigned b = a + 1u; b < n; b++)
-            if (hunt.track[order[b]].level > hunt.track[order[a]].level) {
-                unsigned tmp = order[a]; order[a] = order[b]; order[b] = tmp;
-            }
-    for (unsigned y = 0; y < LCD_H; y++) {
-        for (unsigned x = 0; x < LCD_W; x++) pixel_be(line + 2u * x, y < 25u ? COLOR_HEADER : COLOR_BG);
-        if (y == 24u) for (unsigned x = 0; x < LCD_W; x++) pixel_be(line + 2u * x, COLOR_GRID);
-        put_text_scanline(8, 8, y, "COMPARE", COLOR_ACCENT);
-        snprintf(buf, sizeof(buf), "%u MHZ", stats.frequency_mhz);
-        put_text_scanline(240, 8, y, buf, COLOR_TEXT);
-        for (unsigned i = 0; i < n && i < 6u; i++) {
-            const threat_track_t *t = &hunt.track[order[i]];
-            unsigned top = 32u + i * 20u;
-            if (y == top || y == top + 18u) {
-                for (unsigned x = 8u; x < 312u; x++) pixel_be(line + 2u * x, COLOR_GRID);
-            }
-            if (y > top && y < top + 18u) {
-                bool is_new = (t->reason & THREAT_REASON_NEW) != 0;
-                snprintf(buf, sizeof(buf), "%lu.%03lu", (unsigned long)(t->khz / 1000u),
-                         (unsigned long)(t->khz % 1000u));
-                put_text_scanline(12, top + 5u, y, buf, hunt_level_color(t->level));
-                put_text_scanline(96, top + 5u, y, is_new ? "NEW" : "KNOWN",
-                                  is_new ? COLOR_RED : COLOR_DIM);
-                put_text_scanline(148, top + 5u, y, hunt_level_word(t->level),
-                                  hunt_level_color(t->level));
-                if (t->baseline_code != INT16_MIN) {
-                    int delta = (int)t->code_max - (int)t->baseline_code;
-                    snprintf(buf, sizeof(buf), "%+d", delta / 2);
-                    put_text_scanline(232, top + 5u, y, buf,
-                                      delta >= 20 ? COLOR_RED : COLOR_DIM);
-                } else if (is_new) {
-                    put_text_scanline(232, top + 5u, y, "ABSENT", COLOR_RED);
-                }
-                snprintf(buf, sizeof(buf), "D%u", t->duty_pct);
-                put_text_scanline(288, top + 5u, y, buf, COLOR_DIM);
-            }
-        }
-        if (!n) put_text_scanline(8, 40, y, "NO SIGNALS TRACKED", COLOR_DIM);
-        if (y >= 150u) {
-            for (unsigned x = 0; x < LCD_W; x++) pixel_be(line + 2u * x, COLOR_HEADER);
-            snprintf(buf, sizeof(buf), "%u NEW %u KNOWN HOLD MENU=SWEEP", cmp_new, cmp_known);
-            put_text_scanline(8, 155, y, buf, cmp_new ? COLOR_RED : COLOR_TEXT);
-            put_text_scanline(222, 155, y,
-                              !hunt.baseline_valid ? "BASE OFF"
-                              : hunt_base_auto ? "BASE AUTO" : "BASE SET",
-                              hunt.baseline_valid ? COLOR_GREEN : COLOR_DIM);
-        }
-        record_ui_result(draw_row(y, line));
-    }
-}
-
-static void draw_log_screen(void) {
-    char buf[40];
-    for (unsigned y = 0; y < LCD_H; y++) {
-        for (unsigned x = 0; x < LCD_W; x++) pixel_be(line + 2u * x, y < 25u ? COLOR_HEADER : COLOR_BG);
-        if (y == 24u) for (unsigned x = 0; x < LCD_W; x++) pixel_be(line + 2u * x, COLOR_GRID);
-        put_text_scanline(8, 8, y, "FLAG LOG", COLOR_ACCENT);
-        snprintf(buf, sizeof(buf), "%u MHZ", stats.frequency_mhz);
-        put_text_scanline(240, 8, y, buf, COLOR_TEXT);
-        /* beacon rhythm strip: arrivals of the top track over 30 s */
-        {
-            const threat_track_t *rt = hunt_top_track();
-            if (rt && y >= 30u && y < 42u) {
-                for (unsigned x = 8u; x < 312u; x++) pixel_be(line + 2u * x, COLOR_HEADER);
-                uint32_t newest = 0;
-                for (unsigned i = 0; i < THREAT_ARRIVALS; i++)
-                    if (rt->arrive_ms[i] > newest) newest = rt->arrive_ms[i];
-                if (y == 36u)
-                    for (unsigned x = 8u; x < 312u; x++) pixel_be(line + 2u * x, COLOR_GRID);
-                for (unsigned i = 0; i < THREAT_ARRIVALS; i++) {
-                    uint32_t a = rt->arrive_ms[i];
-                    if (!a || newest < a) continue;
-                    uint32_t age = newest - a;
-                    if (age > 30000u) continue;
-                    unsigned dx = 311u - age * 303u / 30000u;
-                    if (y >= 33u && y < 40u && dx >= 8u)
-                        pixel_be(line + 2u * dx, hunt_level_color(rt->level));
-                }
-                if (rt->periodic) {
-                    snprintf(buf, sizeof(buf), "RHYTHM %u.%02uS",
-                             rt->period_cs / 100u, rt->period_cs % 100u);
-                    put_text_scanline(232, 30, y, buf, COLOR_AMBER);
-                }
-            }
-        }
-        for (unsigned i = 0; i < hunt_log.n && i < 5u; i++) {
-            const threat_log_event_t *e = &hunt_log.ev[hunt_log.n - 1u - i];
-            unsigned top = 46u + i * 18u;
-            if (y > top && y < top + 17u) {
-                for (unsigned x = 8u; x < 14u; x++)
-                    pixel_be(line + 2u * x, hunt_level_color(e->level));
-                snprintf(buf, sizeof(buf), "T%lu", (unsigned long)e->t_s);
-                put_text_scanline(20, top + 4u, y, buf, COLOR_DIM);
-                snprintf(buf, sizeof(buf), "%lu.%03lu", (unsigned long)(e->khz / 1000u),
-                         (unsigned long)(e->khz % 1000u));
-                put_text_scanline(72, top + 4u, y, buf, COLOR_TEXT);
-                put_text_scanline(156, top + 4u, y, hunt_level_word(e->level),
-                                  hunt_level_color(e->level));
-                if (e->reason & THREAT_REASON_NEW) snprintf(buf, sizeof(buf), "NEW");
-                else if (e->reason & THREAT_REASON_PERIODIC) snprintf(buf, sizeof(buf), "BEACON");
-                else if (e->reason & THREAT_REASON_STEADY) snprintf(buf, sizeof(buf), "STEADY");
-                else snprintf(buf, sizeof(buf), "STRONG");
-                put_text_scanline(236, top + 4u, y, buf, hunt_level_color(e->level));
-            }
-        }
-        if (!hunt_log.n) put_text_scanline(8, 40, y, "NO FLAGS YET", COLOR_DIM);
-        if (y >= 150u) {
-            for (unsigned x = 0; x < LCD_W; x++) pixel_be(line + 2u * x, COLOR_HEADER);
-            snprintf(buf, sizeof(buf), "%u EVENTS USB EXPORT", hunt_log.n);
-            put_text_scanline(8, 155, y, buf, COLOR_TEXT);
-        }
-        record_ui_result(draw_row(y, line));
-    }
-}
-
+/* Skips the SPECTRUM view (render_spectrum owns the glass) and the frame when the
+ * SDR is about to capture. Renders at most one frame per VIZ_FRAME_GAP_US. */
 static void hunt_render_throttled(bool force) {
+    (void)force;
+    if (!viz_fb || hunt_screen == VIEW_SPECTRUM) return;
     int64_t now = esp_timer_get_time();
-    if (!force && hunt.changed == hunt_changed_seen &&
-        now - hunt_last_draw_us < 400000) return;
-    hunt_changed_seen = hunt.changed;
+    if ((uint32_t)now - hunt_last_draw_us < VIZ_FRAME_GAP_US) return;
+    if (t_embed_ui_capture_due(now)) return;
     hunt_last_draw_us = (uint32_t)now;
-    /* sparkline feed: the target needle over the noise floor */
-    threat_track_t *tg = threat_track_at(&hunt, hunt_target_idx);
-    unsigned lv = 0;
-    if (tg && tg->ema_code > hunt.floor_code) {
-        lv = (unsigned)(tg->ema_code - hunt.floor_code);
-        if (lv > 80u) lv = 80u;
+    if (hunt_screen != viz_drawn_view) {
+        memset(viz_fb, 0, VIZ_W * VIZ_H * sizeof(uint16_t));
+        viz_drawn_view = hunt_screen;
     }
-    track_hist[track_hist_i++ % 64u] = (uint8_t)lv;
-    /* the lamp on the back mirrors the HUNT verdict, baseline-relative */
-    uint8_t lvl = hunt.verdict;
-    if (hunt.baseline_valid) {
-        lvl = 0;
-        for (unsigned i = 0; i < THREAT_TRACKED; i++)
-            if (hunt.track[i].used && (hunt.track[i].reason & THREAT_REASON_NEW) &&
-                hunt.track[i].level > lvl)
-                lvl = hunt.track[i].level;
-    }
+
+    unsigned new_n = 0, tracked_n = 0;
+    uint8_t verdict = scene_verdict(&hunt, &new_n, &tracked_n);
+    uint32_t now_ms = (uint32_t)(now / 1000);
+    scene_frame_t f = {
+        .frequency_khz = stats.frequency_mhz * 1000u,
+        .verdict = verdict,
+        .baseline_valid = hunt.baseline_valid,
+        .new_n = new_n,
+        .tracked_n = tracked_n,
+        .now_ms = now_ms,
+        .now_s = now_ms / 1000u,
+        .target_idx = hunt_target_idx,
+    };
     static bool led_pulse;
     led_pulse = !led_pulse;
-    hunt_led_update(lvl, led_pulse);
+    hunt_led_update(verdict, led_pulse);
+
     switch (hunt_screen) {
-        case HUNT_SCREEN_HUNT: draw_hunt_screen(); break;
-        case HUNT_SCREEN_TRACK: draw_track_screen(); break;
-        case HUNT_SCREEN_LOG: draw_log_screen(); break;
-        case HUNT_SCREEN_INFO: draw_info_screen(); break;
-        case HUNT_SCREEN_SPECTRUM: break; /* render_spectrum owns the glass */
-        default: draw_compare_screen(); break;
+        case VIEW_DIAL: scene_dial(viz_fb, &hunt, &f); break;
+        case VIEW_RADAR: scene_radar(viz_fb, &hunt, &f); break;
+        case VIEW_LADDER: scene_ladder(viz_fb, &hunt, &f); break;
+        case VIEW_BLOOM: scene_bloom(viz_fb, &hunt, &f); break;
+        case VIEW_TIMELINE: scene_timeline(viz_fb, &hunt_log, &f); break;
+        case VIEW_INFO: {
+            char rows[7][40];
+            unsigned used_n = 0;
+            for (unsigned i = 0; i < THREAT_TRACKED; i++) used_n += hunt.track[i].used ? 1u : 0u;
+            snprintf(rows[0], sizeof(rows[0]), "BUILD %s", HUNT_BUILD_TAG);
+            snprintf(rows[1], sizeof(rows[1]), "UP %lus  CAPTURES %lu",
+                     (unsigned long)(now / 1000000), (unsigned long)hunt.frames);
+            snprintf(rows[2], sizeof(rows[2]), "TRACKS %u  FLOOR %d  HEAP %uK", used_n,
+                     (int)hunt.floor_code,
+                     (unsigned)(heap_caps_get_free_size(MALLOC_CAP_8BIT) / 1024u));
+            snprintf(rows[3], sizeof(rows[3]), "BASE %s  FLAGS %u",
+                     !hunt.baseline_valid ? "OFF" : hunt_base_auto ? "AUTO" : "SET",
+                     hunt_log.n);
+            snprintf(rows[4], sizeof(rows[4]), "T-EMBED ESP-SDR");
+            snprintf(rows[5], sizeof(rows[5]), "BAND 2196-2806 MHZ  2.4GHZ ONLY");
+            snprintf(rows[6], sizeof(rows[6]), "TURN TUNE PRESS VIEW HOLD MENU");
+            const char *ptrs[7];
+            for (unsigned i = 0; i < 7u; i++) ptrs[i] = rows[i];
+            scene_info(viz_fb, (const char *const *)ptrs, 7u);
+            break;
+        }
+        default: return;
     }
+    scene_chrome(viz_fb, &f, VIEW_NAMES[hunt_screen], hunt_screen, VIEW_COUNT);
+    if (!frame_flush_suppressed) record_ui_result(viz_flush(viz_fb));
+    stats.viz_frame_us = (uint32_t)(esp_timer_get_time() - now);
+}
+
+/* One press advances the view. Without the framebuffer only SPECTRUM is usable. */
+static unsigned next_view(unsigned v) {
+    do {
+        v = (v + 1u) % VIEW_COUNT;
+    } while (!viz_fb && v != VIEW_SPECTRUM);
+    return v;
 }
 
 void t_embed_ui_hunt_json(char *out, size_t cap) {
@@ -1827,8 +1401,8 @@ bool t_embed_ui_poll_controls(unsigned *frequency_mhz) {
         }
     }
     if (event.short_click && event.press_context == T_EMBED_INPUT_SDR) {
-        /* one press flips the view: HUNT TRACK COMPARE SPECTRUM LOG INFO */
-        hunt_screen = (hunt_screen + 1u) % HUNT_SCREEN_COUNT;
+        /* one press flips the view: DIAL RADAR LADDER BLOOM SPECTRUM TIMELINE INFO */
+        hunt_screen = next_view(hunt_screen);
         view_valid = false;
         hunt_changed_seen = ~hunt.changed;
         t_embed_ui_invalidate_overlays();
@@ -1886,7 +1460,7 @@ void t_embed_ui_render_view(const t_embed_ui_view_t *view) {
     stats.frequency_mhz = view->frequency_mhz;
     stats.rate_code = view->rate_code;
     stats.step_mhz = view->step_mhz;
-    if (hunt_screen != HUNT_SCREEN_SPECTRUM) {
+    if (hunt_screen != VIEW_SPECTRUM) {
         hunt_render_throttled(redraw);
         last_view = *view;
         view_valid = true;
@@ -1942,7 +1516,7 @@ void t_embed_ui_render_spectrum(const uint8_t *bins, unsigned nfft) {
         hunt_changed_seen = ~hunt.changed;
     }
     esp_err_t graph_result = ESP_OK, waterfall_result = ESP_OK;
-    if (hunt_screen == HUNT_SCREEN_SPECTRUM) {
+    if (hunt_screen == VIEW_SPECTRUM) {
         make_waterfall_row(bins, nfft,
                            waterfall + water_head * LCD_ROW_BYTES);
         water_head = (water_head + 1u) % WATER_H;
