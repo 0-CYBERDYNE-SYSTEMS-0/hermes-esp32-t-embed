@@ -11,7 +11,7 @@ ROOT = Path(__file__).resolve().parents[1]
 class TEmbedMenu(unittest.TestCase):
     def test_six_menu_choices_fit_and_last_choice_can_be_selected(self):
         source = (ROOT / "main/targets/esp32s3/t_embed_ui.c").read_text()
-        renderer = source[source.index("void t_embed_ui_render_menu_overlay("):
+        renderer = source[source.index("static void band_scan("):
                           source.index("void t_embed_ui_invalidate_overlays(")]
         harness = r'''
 #include <assert.h>
@@ -47,17 +47,20 @@ void record_ui_result(int result) { assert(result == 0); }
 '''
         checks = r'''
 int main(void) {
+    // The chip helper is part of the same slice; draw one so -Wunused stays quiet.
+    chip_scan(10, 240, 5, "LIVE", 1);
+    // Six choices: 17 px rows on a 19 px pitch, text 5 px into each box.
     t_embed_ui_render_menu_overlay("MENU", labels, 6, 5, "SELECT");
     assert(overlay_count == 6 && overlay_selection == 5);
     for (unsigned i = 0; i < 6; i++) {
-        assert(first_seen[i] >= 32 && last_seen[i] < 153);
-        if (i) assert(first_seen[i] > last_seen[i - 1]);
+        assert(first_seen[i] == 37 + (int)i * 19);
+        assert(last_seen[i] < 153);
     }
-    // Existing five-choice menus keep their original text positions.
+    // Five choices keep the roomier 19 px row.
     overlay_cache_valid = false;
     for (unsigned i = 0; i < 6; i++) first_seen[i] = last_seen[i] = -1;
     t_embed_ui_render_menu_overlay("MENU", labels, 5, 4, "SELECT");
-    for (unsigned i = 0; i < 5; i++) assert(first_seen[i] == 39 + (int)i * 22);
+    for (unsigned i = 0; i < 5; i++) assert(first_seen[i] == 38 + (int)i * 21);
     assert(first_seen[5] == -1);
 }
 '''

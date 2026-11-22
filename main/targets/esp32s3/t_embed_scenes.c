@@ -86,7 +86,21 @@ void scene_chrome(uint16_t *fb, const scene_frame_t *f, const char *view_name,
     uint16_t sc = f->link == SCENE_LINK_STALE ? VIZ_RED
                 : f->link == SCENE_LINK_PAUSED ? VIZ_AMBER : VIZ_ACCENT;
     snprintf(state, sizeof(state), "%s %u.%uS", word, age_s, age_t);
-    viz_text(fb, (int)VIZ_W - (int)strlen(state) * 6 - 6, 7, state, sc, 1);
+    {
+        /* Boxed like every other state chip, so the field reads as chrome
+         * rather than as another number. */
+        int sw = (int)strlen(state) * 6;
+        int x0 = (int)VIZ_W - sw - 14, x1 = (int)VIZ_W - 10;
+        for (int x = x0; x <= x1; x++) {
+            viz_put(fb, x, 4, sc);
+            viz_put(fb, x, 17, sc);
+        }
+        for (int y = 4; y <= 17; y++) {
+            viz_put(fb, x0, y, sc);
+            viz_put(fb, x1, y, sc);
+        }
+        viz_text(fb, x0 + 4, 7, state, sc, 1);
+    }
 
     /* Stale is a state, not a lie: name it across the top of the body and stop
      * pretending the last frame is current. */

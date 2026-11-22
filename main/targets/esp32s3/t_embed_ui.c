@@ -377,6 +377,45 @@ void t_embed_ui_display_flush(const uint16_t *pixels, unsigned y0, unsigned y1) 
 static void put_text_scanline(int x, unsigned text_y, unsigned screen_y,
                               const char *text, uint16_t color);
 
+/* -------------------------------------------------------------------------
+ * Panel language: chips, boxed rows and a footer bar, so the glass reads as
+ * one instrument rather than three apps drawing their own chrome.
+ * Every helper is scanline-shaped: the renderers below are called once per
+ * panel row with `line` pointing at that row.
+ * ---------------------------------------------------------------------- */
+static void band_scan(unsigned y, unsigned y0, unsigned y1, int x0, int x1, uint16_t color) {
+    if (y < y0 || y >= y1) return;
+    if (x0 < 0) x0 = 0;
+    if (x1 > (int)LCD_W) x1 = (int)LCD_W;
+    for (int x = x0; x < x1; x++) pixel_be(line + 2u * x, color);
+}
+
+/* One-pixel outline: top and bottom rows, plus the two verticals on every row. */
+static void frame_scan(unsigned y, unsigned y0, unsigned y1, int x0, int x1, uint16_t color) {
+    if (y < y0 || y > y1) return;
+    if (y == y0 || y == y1) {
+        for (int x = x0; x <= x1; x++) pixel_be(line + 2u * x, color);
+        return;
+    }
+    pixel_be(line + 2u * x0, color);
+    pixel_be(line + 2u * x1, color);
+}
+
+/* Bordered label, top-left anchored: the state chip on every screen. */
+static void chip_scan(unsigned y, int x, unsigned y0, const char *text, uint16_t color) {
+    int w = (int)strlen(text) * 6 + 8;
+    frame_scan(y, y0, y0 + 12u, x, x + w, color);
+    put_text_scanline(x + 4, y0 + 3u, y, text, color);
+}
+
+static void footer_hint_scan(unsigned y, const char *hint, const char *right) {
+    if (y < 153u) return;
+    if (y == 153u) band_scan(y, 153u, 154u, 0, (int)LCD_W, COLOR_GRID);
+    band_scan(y, 154u, 170u, 0, (int)LCD_W, COLOR_HEADER);
+    put_text_scanline(8, 158, y, hint, COLOR_DIM);
+    if (right) put_text_scanline((int)LCD_W - (int)strlen(right) * 6 - 8, 158, y, right, COLOR_DIM);
+}
+
 void t_embed_ui_render_menu_overlay(const char *title, const char *const *items,
                                     unsigned count, unsigned selected,
                                     const char *hint) {
@@ -393,32 +432,23 @@ void t_embed_ui_render_menu_overlay(const char *title, const char *const *items,
     overlay_selection = selected;
     overlay_hint = hint;
     prompt_overlay_valid = false;
+    unsigned row_h = count >= 6u ? 17u : (count == 5u ? 19u : 22u);
     for (unsigned y = 0; y < LCD_H; y++) {
-        uint16_t background = y < 25u ? COLOR_HEADER : COLOR_BG;
-        for (unsigned x = 0; x < LCD_W; x++) pixel_be(line + 2u * x, background);
-        if (y == 24u) {
-            for (unsigned x = 0; x < LCD_W; x++) pixel_be(line + 2u * x, COLOR_GRID);
-        }
+        band_scan(y, 0, LCD_H, 0, (int)LCD_W, COLOR_BG);
+        band_scan(y, 0, 24u, 0, (int)LCD_W, COLOR_HEADER);
+        if (y == 23u) band_scan(y, 23u, 24u, 0, (int)LCD_W, COLOR_GRID);
         put_text_scanline(8, 8, y, title, COLOR_ACCENT);
         for (unsigned i = 0; i < count; i++) {
-            unsigned row_height = count > 5u ? 18u : 22u;
-            unsigned first_y = 32u + i * row_height;
-            unsigned last_y = first_y + row_height - 2u;
-            if (y >= first_y && y < last_y) {
-                uint16_t fill = i == selected ? COLOR_HEADER : COLOR_BG;
-                for (unsigned x = 16u; x < LCD_W - 16u; x++)
-                    pixel_be(line + 2u * x, fill);
-            }
-            if (y == first_y || y + 1u == last_y) {
-                uint16_t edge = i == selected ? COLOR_ACCENT : COLOR_GRID;
-                for (unsigned x = 16u; x < LCD_W - 16u; x++)
-                    pixel_be(line + 2u * x, edge);
-            }
-            if (y >= first_y + 7u && y < first_y + 14u)
-                put_text_scanline(28, first_y + 7u, y, items[i],
-                                  i == selected ? COLOR_ACCENT : COLOR_TEXT);
+            unsigned top = 32u + i * (row_h + 2u);
+            unsigned bottom = top + row_h - 1u;
+            bool on = i == selected;
+            band_scan(y, top, bottom + 1u, 8, (int)LCD_W - 8, on ? COLOR_HEADER : COLOR_BG);
+            if (on) band_scan(y, top, bottom + 1u, 8, 11, COLOR_ACCENT);
+            frame_scan(y, top, bottom, 8, (int)LCD_W - 9, on ? COLOR_ACCENT : COLOR_GRID);
+            put_text_scanline(18, top + (row_h - 7u) / 2u, y, items[i],
+                              on ? COLOR_ACCENT : COLOR_TEXT);
         }
-        put_text_scanline(8, 153, y, hint ? hint : "TURN SELECT PRESS OPEN", COLOR_DIM);
+        footer_hint_scan(y, hint ? hint : "TURN SELECT - PRESS OPEN", NULL);
         record_ui_result(draw_row(y, line));
     }
 }
@@ -448,21 +478,25 @@ void t_embed_ui_render_confirm_overlay(const char *title, const char *warning,
     if (!stats.ready || !title) return;
     if (pct > 100u) pct = 100u;
     for (unsigned y = 0; y < LCD_H; y++) {
-        uint16_t background = y < 25u ? COLOR_HEADER : COLOR_BG;
-        for (unsigned x = 0; x < LCD_W; x++) pixel_be(line + 2u * x, background);
-        if (y == 24u)
-            for (unsigned x = 0; x < LCD_W; x++) pixel_be(line + 2u * x, COLOR_RED);
-        put_text_scanline(8, 8, y, title, COLOR_RED);
-        if (warning) put_text_scanline(8, 62, y, warning, COLOR_TEXT);
+        band_scan(y, 0, LCD_H, 0, (int)LCD_W, COLOR_BG);
+        band_scan(y, 0, 24u, 0, (int)LCD_W, COLOR_HEADER);
+        if (y == 23u) band_scan(y, 23u, 24u, 0, (int)LCD_W, COLOR_GRID);
+        put_text_scanline(8, 8, y, "CONFIRM", COLOR_RED);
+        /* panel */
+        band_scan(y, 37u, 144u, 9, (int)LCD_W - 9, COLOR_HEADER);
+        frame_scan(y, 36u, 144u, 8, (int)LCD_W - 9, COLOR_RED);
+        put_text_scanline(18, 48, y, title, COLOR_RED);
+        if (warning) put_text_scanline(18, 62, y, warning, COLOR_TEXT);
         if (y >= 84u && y < 96u) {
             for (unsigned i = 0; i < 10u; i++) {
-                unsigned x0 = 8u + i * 30u;
+                unsigned x0 = 18u + i * 28u;
                 bool lit = (i + 1u) * 10u <= pct;
-                for (unsigned x = x0; x < x0 + 28u; x++)
-                    pixel_be(line + 2u * x, lit ? COLOR_RED : COLOR_GRID);
+                band_scan(y, 84u, 96u, (int)x0, (int)(x0 + 24u),
+                          lit ? COLOR_RED : COLOR_GRID);
             }
         }
-        if (hint) put_text_scanline(8, 108, y, hint, COLOR_DIM);
+        put_text_scanline(18, 104, y, "HOLD 1S", COLOR_RED);
+        if (hint) put_text_scanline(18, 116, y, hint, COLOR_DIM);
         record_ui_result(draw_row(y, line));
     }
 }
@@ -655,7 +689,7 @@ static esp_err_t draw_status_bars(const t_embed_ui_view_t *view) {
         put_text_scanline_scaled(frequency_x, 3, y, frequency, COLOR_TEXT, 2);
         put_text_scanline(112, 9, y, "MHZ", COLOR_DIM);
         put_text_scanline(154, 9, y, span, COLOR_TEXT);
-        put_text_scanline((int)LCD_W - (int)strlen(state) * 6 - 6, 9, y, state, state_color);
+        chip_scan(y, (int)LCD_W - ((int)strlen(state) * 6 + 8) - 6, 5u, state, state_color);
         put_text_scanline(6, 15, y, step, COLOR_DIM);
         esp_err_t err = draw_row(y, line);
         if (err != ESP_OK) return err;
@@ -1105,32 +1139,26 @@ bool t_embed_ui_init(unsigned initial_frequency_mhz) {
     return true;
 }
 
+static const char *const APP_NAMES[3] = { "ESP-SDR", "USB MICROPHONE", "HERMES" };
+static const char *const APP_SUBS[3] = { "2.4GHZ - RING CAPTURE",
+                                         "BRIDGE TO HOST - 48KHZ",
+                                         "WSS - PUSH TO TALK" };
+
 static void draw_launcher_row(unsigned y, unsigned selection) {
-    const unsigned first_y[] = { 43u, 77u, 111u };
-    const unsigned last_y[] = { 69u, 103u, 137u };
-    const char *labels[] = { "ESP-SDR", "USB MICROPHONE", "HERMES" };
+    const unsigned tops[] = { 31u, 73u, 115u };
     unsigned selected = selection % 3u;
-    /* The caller fills every scanline before the band drawing below; a full-row
-     * fill here would erase the header band, title, subtitle, and grid line. */
     for (unsigned i = 0; i < 3u; i++) {
-        if (y >= first_y[i] && y < last_y[i]) {
-            for (unsigned x = 20; x < LCD_W - 20u; x++)
-                pixel_be(line + 2u * x, i == selected ? COLOR_HEADER : COLOR_BG);
-        }
-    }
-    for (unsigned i = 0; i < 3u; i++) {
-        if (y == first_y[i] || y + 1u == last_y[i]) {
-            for (unsigned x = 20; x < LCD_W - 20u; x++)
-                pixel_be(line + 2u * x, i == selected ? COLOR_ACCENT : COLOR_GRID);
-        }
-    }
-    for (unsigned i = 0; i < 3u; i++) {
-        if (y >= first_y[i] + 12u && y < first_y[i] + 19u) {
-            const char *label = labels[i];
-            int x = (int)(LCD_W - strlen(label) * 6u) / 2;
-            put_text_scanline(x, first_y[i] + 12u, y, label,
-                              i == selected ? COLOR_ACCENT : COLOR_DIM);
-        }
+        unsigned top = tops[i], bottom = top + 36u;
+        bool on = i == selected;
+        band_scan(y, top, bottom, 8, (int)LCD_W - 8, on ? COLOR_HEADER : COLOR_BG);
+        if (on) band_scan(y, top, bottom, 8, 11, COLOR_ACCENT);
+        frame_scan(y, top, bottom - 1u, 8, (int)LCD_W - 9, on ? COLOR_ACCENT : COLOR_GRID);
+        /* index, name, subtitle — one left edge so the eye scans a column */
+        char idx[2] = { (char)('1' + i), '\0' };
+        put_text_scanline(18, top + 8u, y, idx, on ? COLOR_ACCENT : COLOR_DIM);
+        put_text_scanline(30, top + 8u, y, APP_NAMES[i], on ? COLOR_ACCENT : COLOR_TEXT);
+        put_text_scanline(30, top + 21u, y, APP_SUBS[i], COLOR_DIM);
+        if (on) put_text_scanline((int)LCD_W - 24, top + 14u, y, ">", COLOR_ACCENT);
     }
 }
 
@@ -1139,16 +1167,14 @@ void t_embed_ui_render_launcher(unsigned selection) {
     view_valid = false;
     mic_screen_drawn = false;
     for (unsigned y = 0; y < LCD_H; y++) {
-        uint16_t background = y < 25u ? COLOR_HEADER : COLOR_BG;
-        for (unsigned x = 0; x < LCD_W; x++) pixel_be(line + 2u * x, background);
-        if (y == 24u) {
-            for (unsigned x = 0; x < LCD_W; x++) pixel_be(line + 2u * x, COLOR_GRID);
-        }
-        put_text_scanline(8, 8, y, "T-EMBED APPS", COLOR_ACCENT);
-        put_text_scanline(8, 34, y, "SELECT APP", COLOR_DIM);
+        band_scan(y, 0, LCD_H, 0, (int)LCD_W, COLOR_BG);
+        band_scan(y, 0, 24u, 0, (int)LCD_W, COLOR_HEADER);
+        if (y == 23u) band_scan(y, 23u, 24u, 0, (int)LCD_W, COLOR_GRID);
+        put_text_scanline(8, 8, y, "T-EMBED", COLOR_ACCENT);
+        put_text_scanline(62, 8, y, "LAUNCHER", COLOR_DIM);
+        chip_scan(y, (int)LCD_W - 6 * 5 - 16, 5u, "READY", COLOR_ACCENT);
         draw_launcher_row(y, selection);
-        put_text_scanline(8, 139, y, "TURN TO SELECT", COLOR_DIM);
-        put_text_scanline(8, 153, y, "PRESS TO OPEN", COLOR_TEXT);
+        footer_hint_scan(y, "TURN SELECT - PRESS LAUNCH", HUNT_BUILD_TAG);
         record_ui_result(draw_row(y, line));
     }
 }
