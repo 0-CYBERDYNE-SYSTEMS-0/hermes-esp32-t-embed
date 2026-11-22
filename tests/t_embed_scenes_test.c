@@ -68,16 +68,21 @@ int main(void) {
         for (unsigned x = 240; x < 316; x++)
             if (fb[y * VIZ_W + x] == VIZ_RED) red_header++;
     assert(red_header > 0u);
-    /* and a live frame must not paint red in that field */
+    /* and a live frame must not paint red in that field, but must paint the
+     * accent-coloured LIVE word — a silent no-op would pass a red-only check */
     f.link = SCENE_LINK_LIVE;
     f.age_ms = 300u;
     clear_fb();
     scene_chrome(fb, &f, "DIAL", 0u, 7u);
     red_header = 0;
+    unsigned accent_header = 0;
     for (unsigned y = 4; y < 18; y++)
-        for (unsigned x = 240; x < 316; x++)
+        for (unsigned x = 240; x < 316; x++) {
             if (fb[y * VIZ_W + x] == VIZ_RED) red_header++;
+            if (fb[y * VIZ_W + x] == VIZ_ACCENT) accent_header++;
+        }
     assert(red_header == 0u);
+    assert(accent_header > 0u);
 
     /* DIAL: pixel (153,141) is radius 61.4 at angle 120.3 deg from (100,110).
      * Filled at full scale (fill runs to 135 deg), unfilled at zero (fill ends at -135). */
