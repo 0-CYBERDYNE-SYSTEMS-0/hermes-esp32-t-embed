@@ -87,6 +87,66 @@ static bool microphone_menu_active;
 static bool microphone_menu_wait_release;
 static unsigned microphone_menu_selection;
 static bool home_requested;
+
+/* D5: ending a session is a held confirm, never a tapped menu item. */
+static bool sdr_confirm_active;
+static bool sdr_confirm_wait_release;
+static uint32_t confirm_drawn_pct = 255u;
+static uint32_t confirm_drawn_ms;
+
+/* D2/D3: one heartbeat for the whole app — when did real data last arrive? */
+static uint32_t last_data_ms;
+static uint32_t last_header_ms;
+
+/* D8: sequence-numbered operator actions, in PSRAM, never in BSS. */
+#define UI_AUDIT_DEPTH 24u
+typedef struct {
+    uint32_t seq;
+    uint32_t t_s;
+    char text[18];
+} ui_audit_entry_t;
+static ui_audit_entry_t *ui_audit;
+static unsigned ui_audit_head;
+static unsigned ui_audit_count;
+static uint32_t ui_audit_seq;
+
+static void ui_audit_push(const char *text) {
+    if (!ui_audit || !text) return;
+    ui_audit_entry_t *e = &ui_audit[ui_audit_head];
+    ui_audit_seq++;
+    e->seq = ui_audit_seq;
+    e->t_s = (uint32_t)(esp_timer_get_time() / 1000000);
+    strncpy(e->text, text, sizeof(e->text) - 1u);
+    e->text[sizeof(e->text) - 1u] = '\0';
+    ui_audit_head = (ui_audit_head + 1u) % UI_AUDIT_DEPTH;
+    if (ui_audit_count < UI_AUDIT_DEPTH) ui_audit_count++;
+}
+
+static const ui_audit_entry_t *ui_audit_last(void) {
+    if (!ui_audit || !ui_audit_count) return NULL;
+    unsigned idx = (ui_audit_head + UI_AUDIT_DEPTH - 1u) % UI_AUDIT_DEPTH;
+    return &ui_audit[idx];
+}
+
+/* Newest first, one line per entry: "SEQ 0042 T1234 HOME ARM". Text only —
+ * the ring never holds a credential, so this is safe to print on demand. */
+unsigned t_embed_ui_audit_text(char *out, size_t cap, unsigned max) {
+    if (!out || cap == 0u || !ui_audit) return 0;
+    out[0] = '\0';
+    size_t used = 0;
+    unsigned n = 0;
+    for (unsigned i = 0; i < max && i < ui_audit_count; i++) {
+        unsigned idx = (ui_audit_head + UI_AUDIT_DEPTH - 1u - i) % UI_AUDIT_DEPTH;
+        const ui_audit_entry_t *e = &ui_audit[idx];
+        int wrote = snprintf(out + used, cap - used, "SEQ %04lu T%lu %s\n",
+                             (unsigned long)e->seq, (unsigned long)e->t_s, e->text);
+        if (wrote <= 0 || (size_t)wrote >= cap - used) break;
+        used += (size_t)wrote;
+        n++;
+    }
+    return n;
+}
+
 static bool frame_flush_suppressed;
 static bool overlay_cache_valid;
 static const char *overlay_title;
@@ -117,6 +177,35 @@ static const uint16_t COLOR_ACCENT = RGB565_COLOR(125, 207, 255);
 static const uint16_t COLOR_PEAK = RGB565_COLOR(255, 158, 100);
 static const uint16_t COLOR_MUTE = RGB565_COLOR(190, 78, 98);
 static const uint16_t COLOR_RED = RGB565_COLOR(255, 77, 94);
+
+/* D2/D3: one heartbeat for the whole app — when did real data last arrive? */
+static uint32_t boot_ms;
+
+static uint32_t data_age_ms(void) {
+    uint32_t now_ms = (uint32_t)(esp_timer_get_time() / 1000);
+    /* Before the first frame, age is measured from boot so a dead radio still
+     * goes stale instead of sitting at LIVE 0.0S forever. */
+    uint32_t base = last_data_ms ? last_data_ms : boot_ms;
+    if (!base) return 60000u;
+    uint32_t age = now_ms - base;
+    return age > 60000u ? 60000u : age;
+}
+
+static uint8_t link_state(void) {
+    if (stats.paused) return SCENE_LINK_PAUSED;
+    return data_age_ms() > SCENE_STALE_MS ? SCENE_LINK_STALE : SCENE_LINK_LIVE;
+}
+
+/* The same three words, in the same field, in every view and on the spectrum. */
+static void link_state_text(char *out, size_t n) {
+    uint32_t age = data_age_ms();
+    unsigned s = (unsigned)(age / 1000u);
+    if (s > 99u) s = 99u;
+    unsigned tenths = (unsigned)((age % 1000u) / 100u);
+    const char *word = stats.paused ? "PAUSED" : "LIVE";
+    if (!stats.paused && age > SCENE_STALE_MS) word = "STALE";
+    snprintf(out, n, "%s %u.%uS", word, s, tenths);
+}
 
 /* --------------------------- tracker-hunt triage --------------------------- */
 #define VIEW_DIAL 0u
@@ -338,7 +427,6 @@ void t_embed_ui_invalidate_overlays(void) {
     overlay_cache_valid = false;
     prompt_overlay_valid = false;
 }
-
 static void put_text_scanline(int x, unsigned text_y, unsigned screen_y,
                               const char *text, uint16_t color) {
     if (screen_y < text_y || screen_y >= text_y + 7u) return;
@@ -350,6 +438,32 @@ static void put_text_scanline(int x, unsigned text_y, unsigned screen_y,
             if (cols[col] & (1u << row)) pixel_be(line + 2u * (unsigned)(x + (int)col), color);
         }
         x += 6;
+    }
+}
+
+/* D5: the only destructive act in the app gets a held confirm, a named
+ * consequence, and a bar that proves the hold is being counted. */
+void t_embed_ui_render_confirm_overlay(const char *title, const char *warning,
+                                       const char *hint, unsigned pct) {
+    if (!stats.ready || !title) return;
+    if (pct > 100u) pct = 100u;
+    for (unsigned y = 0; y < LCD_H; y++) {
+        uint16_t background = y < 25u ? COLOR_HEADER : COLOR_BG;
+        for (unsigned x = 0; x < LCD_W; x++) pixel_be(line + 2u * x, background);
+        if (y == 24u)
+            for (unsigned x = 0; x < LCD_W; x++) pixel_be(line + 2u * x, COLOR_RED);
+        put_text_scanline(8, 8, y, title, COLOR_RED);
+        if (warning) put_text_scanline(8, 62, y, warning, COLOR_TEXT);
+        if (y >= 84u && y < 96u) {
+            for (unsigned i = 0; i < 10u; i++) {
+                unsigned x0 = 8u + i * 30u;
+                bool lit = (i + 1u) * 10u <= pct;
+                for (unsigned x = x0; x < x0 + 28u; x++)
+                    pixel_be(line + 2u * x, lit ? COLOR_RED : COLOR_GRID);
+            }
+        }
+        if (hint) put_text_scanline(8, 108, y, hint, COLOR_DIM);
+        record_ui_result(draw_row(y, line));
     }
 }
 
@@ -519,13 +633,18 @@ static void put_text_scanline_scaled(int x, unsigned text_y, unsigned screen_y,
 }
 
 static esp_err_t draw_status_bars(const t_embed_ui_view_t *view) {
-    char frequency[12], span[16], step[16];
+    char frequency[12], span[16], step[16], state[20];
     snprintf(frequency, sizeof(frequency), "%u", view->frequency_mhz);
     unsigned span_mhz = view->rate_code == 6 ? 16u : view->rate_code == 0 ? 80u : 40u;
     snprintf(span, sizeof(span), "SPAN %u", span_mhz);
     snprintf(step, sizeof(step), "STEP %u MHZ", view->step_mhz);
     size_t frequency_len = strlen(frequency);
     int frequency_x = 61 + (frequency_len < 4u ? (int)((4u - frequency_len) * 6u) : 0);
+    /* D2/D3: the spectrum view carries the same freshness field as the scenes. */
+    link_state_text(state, sizeof(state));
+    uint8_t st = link_state();
+    uint16_t state_color = st == SCENE_LINK_STALE ? COLOR_RED
+                         : st == SCENE_LINK_PAUSED ? COLOR_PEAK : COLOR_ACCENT;
 
     for (unsigned y = 0; y < HEADER_H; y++) {
         for (unsigned x = 0; x < LCD_W; x++) pixel_be(line + x * 2u, COLOR_HEADER);
@@ -536,8 +655,7 @@ static esp_err_t draw_status_bars(const t_embed_ui_view_t *view) {
         put_text_scanline_scaled(frequency_x, 3, y, frequency, COLOR_TEXT, 2);
         put_text_scanline(112, 9, y, "MHZ", COLOR_DIM);
         put_text_scanline(154, 9, y, span, COLOR_TEXT);
-        put_text_scanline(277, 9, y, view->paused ? "PAUSE" : "LIVE",
-                          view->paused ? COLOR_PEAK : COLOR_ACCENT);
+        put_text_scanline((int)LCD_W - (int)strlen(state) * 6 - 6, 9, y, state, state_color);
         put_text_scanline(6, 15, y, step, COLOR_DIM);
         esp_err_t err = draw_row(y, line);
         if (err != ESP_OK) return err;
@@ -959,6 +1077,14 @@ bool t_embed_ui_init(unsigned initial_frequency_mhz) {
     viz_fb = heap_caps_malloc(VIZ_W * VIZ_H * sizeof(uint16_t),
                               MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (!viz_fb) record_failure();
+    /* D8: 24 operator actions, ~600 B, PSRAM so the SRAM guard never sees it. */
+    ui_audit = heap_caps_malloc(sizeof(ui_audit_entry_t) * UI_AUDIT_DEPTH,
+                                MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (ui_audit) {
+        memset(ui_audit, 0, sizeof(ui_audit_entry_t) * UI_AUDIT_DEPTH);
+    } else {
+        record_failure();
+    }
     hunt_screen = viz_fb ? VIEW_DIAL : VIEW_SPECTRUM;
     /* Latch encoder-key presses so taps inside a blocking capture window are
      * not lost; degrades silently to level polling if the service is taken. */
@@ -968,6 +1094,7 @@ bool t_embed_ui_init(unsigned initial_frequency_mhz) {
     }
     t_embed_ui_invalidate_overlays();
     stats.ready = true;
+    boot_ms = (uint32_t)(esp_timer_get_time() / 1000);
     next_capture_us = esp_timer_get_time();
     t_embed_ui_view_t initial = { .frequency_mhz = initial_frequency_mhz,
                                   .rate_code = rate_code,
@@ -1095,15 +1222,23 @@ static void hunt_render_throttled(bool force) {
     unsigned new_n = 0, tracked_n = 0;
     uint8_t verdict = scene_verdict(&hunt, &new_n, &tracked_n);
     uint32_t now_ms = (uint32_t)(now / 1000);
+    uint32_t age = data_age_ms();
+    uint8_t link = link_state();
+    /* Freeze the animation clock when the data stops: a sweeping radar on a dead
+     * feed is exactly the lie D3 forbids. */
+    static uint32_t anim_ms;
+    if (link == SCENE_LINK_LIVE || !anim_ms) anim_ms = now_ms;
     scene_frame_t f = {
         .frequency_khz = stats.frequency_mhz * 1000u,
         .verdict = verdict,
         .baseline_valid = hunt.baseline_valid,
         .new_n = new_n,
         .tracked_n = tracked_n,
-        .now_ms = now_ms,
-        .now_s = now_ms / 1000u,
+        .now_ms = anim_ms,
+        .now_s = anim_ms / 1000u,
         .target_idx = hunt_target_idx,
+        .age_ms = age,
+        .link = link,
     };
     static bool led_pulse;
     led_pulse = !led_pulse;
@@ -1116,7 +1251,7 @@ static void hunt_render_throttled(bool force) {
         case VIEW_BLOOM: scene_bloom(viz_fb, &hunt, &f); break;
         case VIEW_TIMELINE: scene_timeline(viz_fb, &hunt_log, &f); break;
         case VIEW_INFO: {
-            char rows[7][40];
+            char rows[8][40];
             unsigned used_n = 0;
             for (unsigned i = 0; i < THREAT_TRACKED; i++) used_n += hunt.track[i].used ? 1u : 0u;
             snprintf(rows[0], sizeof(rows[0]), "BUILD %s", HUNT_BUILD_TAG);
@@ -1131,9 +1266,14 @@ static void hunt_render_throttled(bool force) {
             snprintf(rows[4], sizeof(rows[4]), "T-EMBED ESP-SDR");
             snprintf(rows[5], sizeof(rows[5]), "BAND 2196-2806 MHZ  2.4GHZ ONLY");
             snprintf(rows[6], sizeof(rows[6]), "TURN TUNE PRESS VIEW HOLD MENU");
-            const char *ptrs[7];
-            for (unsigned i = 0; i < 7u; i++) ptrs[i] = rows[i];
-            scene_info(viz_fb, (const char *const *)ptrs, 7u);
+            /* D8: the last operator action, with its sequence number. */
+            const ui_audit_entry_t *a = ui_audit_last();
+            if (a) snprintf(rows[7], sizeof(rows[7]), "SEQ %04lu %s",
+                            (unsigned long)a->seq, a->text);
+            else snprintf(rows[7], sizeof(rows[7]), "SEQ ---- NO INPUT YET");
+            const char *ptrs[8];
+            for (unsigned i = 0; i < 8u; i++) ptrs[i] = rows[i];
+            scene_info(viz_fb, (const char *const *)ptrs, 8u);
             break;
         }
         default: return;
@@ -1220,6 +1360,10 @@ bool t_embed_ui_poll_launcher(unsigned *selection, bool *activate) {
     bool changed = event.detents != 0;
     if (changed) *selection = t_embed_menu_move(*selection, event.detents, 3u);
     *activate = event.short_click && event.press_context == T_EMBED_INPUT_LAUNCHER;
+    if (*activate) {
+        static const char *const apps[3] = { "LAUNCH SDR", "LAUNCH MIC", "LAUNCH HERMES" };
+        ui_audit_push(apps[*selection % 3u]);
+    }
     return changed;
 }
 
@@ -1310,6 +1454,47 @@ bool t_embed_ui_poll_controls(unsigned *frequency_mhz) {
     bool changed = false;
     int64_t now = esp_timer_get_time();
     t_embed_input_event_t event;
+    if (sdr_confirm_active) {
+        /* D5: a tap cancels, only a full second of intent restarts the device. */
+        t_embed_ui_poll_input(T_EMBED_INPUT_SDR_MENU, 1000u, &event);
+        if (sdr_confirm_wait_release) {
+            if (event.released) sdr_confirm_wait_release = false;
+            return false;
+        }
+        if (event.hold && event.press_context == T_EMBED_INPUT_SDR_MENU) {
+            sdr_confirm_active = false;
+            sdr_confirm_wait_release = false;
+            home_requested = true;
+            ui_audit_push("HOME EXEC");
+            return true;
+        }
+        if (event.short_click) {
+            sdr_confirm_active = false;
+            ui_audit_push("HOME CANCEL");
+            /* The confirm panel overwrote the menu without touching its cache. */
+            t_embed_ui_invalidate_overlays();
+            sdr_render_menu();
+            return true;
+        }
+        unsigned pct = 0;
+        if (event.down && event.pressed_at_us > 0) {
+            int64_t held = now - event.pressed_at_us;
+            if (held > 0) {
+                uint32_t p = (uint32_t)(held / 10000);
+                pct = p > 100u ? 100u : p;
+            }
+        }
+        uint32_t now_ms = (uint32_t)(now / 1000);
+        if (pct != confirm_drawn_pct || (uint32_t)(now_ms - confirm_drawn_ms) >= 100u) {
+            confirm_drawn_pct = pct;
+            confirm_drawn_ms = now_ms;
+            t_embed_ui_render_confirm_overlay("RESTART TO LAUNCHER",
+                                              "RADIO STOPS. CAPTURE ENDS.",
+                                              "HOLD 1S TO CONFIRM - RELEASE CANCEL",
+                                              pct);
+        }
+        return false;
+    }
     if (sdr_menu_active) {
         t_embed_ui_poll_input(T_EMBED_INPUT_SDR_MENU, 0u, &event);
         if (sdr_menu_wait_release) {
@@ -1337,6 +1522,7 @@ bool t_embed_ui_poll_controls(unsigned *frequency_mhz) {
             if (sdr_span_menu_active) {
                 static const unsigned spans[] = { 6u, 1u, 0u };
                 rate_code = spans[sdr_span_selection];
+                ui_audit_push(rate_code == 6u ? "SPAN 16" : rate_code == 1u ? "SPAN 40" : "SPAN 80");
                 sdr_span_menu_active = false;
                 changed = true;
             } else if (sdr_base_menu_active) {
@@ -1349,12 +1535,18 @@ bool t_embed_ui_poll_controls(unsigned *frequency_mhz) {
                         if (hunt.track[i].used) { next = i; break; }
                     hunt_target_idx = next; /* wraps to auto after the last */
                 }
+                {
+                    static const char *const actions[] = { "SWEEP NEW", "BASE SAVE",
+                                                           "BASE CLEAR", "TARGET" };
+                    if (sdr_base_selection < 4u) ui_audit_push(actions[sdr_base_selection]);
+                }
                 sdr_base_menu_active = false;
                 view_valid = false;
                 t_embed_ui_invalidate_overlays();
                 changed = true;
             } else if (sdr_menu_selection == 0u) {
                 paused = !paused;
+                ui_audit_push(paused ? "PAUSE" : "RESUME");
                 next_capture_us = now;
                 changed = true;
             } else if (sdr_menu_selection == 1u) {
@@ -1362,12 +1554,21 @@ bool t_embed_ui_poll_controls(unsigned *frequency_mhz) {
                 sdr_span_selection = rate_code == 6u ? 0u : rate_code == 1u ? 1u : 2u;
             } else if (sdr_menu_selection == 2u) {
                 cycle_step();
+                ui_audit_push("STEP");
                 changed = true;
             } else if (sdr_menu_selection == 3u) {
                 sdr_base_menu_active = true;
                 sdr_base_selection = 0;
             } else if (sdr_menu_selection == 4u) {
-                home_requested = true;
+                /* D5: home is armed, not executed. The tap that picked it has
+                 * already been released, so a fresh press starts the hold. */
+                sdr_confirm_active = true;
+                sdr_confirm_wait_release = false;
+                confirm_drawn_pct = 255u;
+                ui_audit_push("HOME ARM");
+                t_embed_ui_render_confirm_overlay("RESTART TO LAUNCHER",
+                                                  "RADIO STOPS. CAPTURE ENDS.",
+                                                  "HOLD 1S TO CONFIRM - RELEASE CANCEL", 0u);
             } else {
                 sdr_menu_active = false;
                 view_valid = false;
@@ -1403,6 +1604,7 @@ bool t_embed_ui_poll_controls(unsigned *frequency_mhz) {
     if (event.short_click && event.press_context == T_EMBED_INPUT_SDR) {
         /* one press flips the view: DIAL RADAR LADDER BLOOM SPECTRUM TIMELINE INFO */
         hunt_screen = next_view(hunt_screen);
+        ui_audit_push(VIEW_NAMES[hunt_screen]);
         view_valid = false;
         hunt_changed_seen = ~hunt.changed;
         t_embed_ui_invalidate_overlays();
@@ -1412,6 +1614,7 @@ bool t_embed_ui_poll_controls(unsigned *frequency_mhz) {
         sdr_menu_active = true;
         sdr_menu_selection = 0;
         sdr_menu_wait_release = true;
+        ui_audit_push("MENU OPEN");
         t_embed_gesture_suppress_until_release(&gesture);
         t_embed_ui_invalidate_overlays();
     }
@@ -1466,7 +1669,10 @@ void t_embed_ui_render_view(const t_embed_ui_view_t *view) {
         view_valid = true;
         return;
     }
-    if (!redraw) return;
+    /* D2: the header keeps its age field honest even when nothing else redraws. */
+    uint32_t now_ms = (uint32_t)(esp_timer_get_time() / 1000);
+    bool age_tick = (uint32_t)(now_ms - last_header_ms) >= 250u;
+    if (!redraw && !age_tick) return;
     if (retune) {
         memset(waterfall, 0, WATER_H * LCD_ROW_BYTES);
         water_head = 0;
@@ -1475,7 +1681,8 @@ void t_embed_ui_render_view(const t_embed_ui_view_t *view) {
         record_ui_result(draw_axis(view));
     }
     record_ui_result(draw_status_bars(view));
-    record_ui_result(draw_footer());
+    if (redraw) record_ui_result(draw_footer());
+    last_header_ms = now_ms;
     last_view = *view;
     view_valid = true;
 }
@@ -1492,6 +1699,8 @@ void t_embed_ui_render_spectrum(const uint8_t *bins, unsigned nfft) {
     unsigned span_khz = rate_code == 6u ? 16000u : rate_code == 0u ? 80000u : 40000u;
     threat_observe(&hunt, bins, nfft, stats.frequency_mhz * 1000u, span_khz,
                    (uint32_t)(esp_timer_get_time() / 1000));
+    /* D2: the heartbeat every view's age field reads from. */
+    last_data_ms = (uint32_t)(esp_timer_get_time() / 1000);
     for (unsigned i = 0; i < THREAT_TRACKED; i++) {
         threat_track_t *t = &hunt.track[i];
         if (!t->used) continue;

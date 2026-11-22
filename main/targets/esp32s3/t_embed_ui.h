@@ -78,11 +78,16 @@ bool t_embed_ui_home_requested(void);
 void t_embed_ui_render_menu_overlay(const char *title, const char *const *items,
                                     unsigned count, unsigned selected,
                                     const char *hint);
+/* D5: the held-confirm panel used before anything irreversible. */
+void t_embed_ui_render_confirm_overlay(const char *title, const char *warning,
+                                       const char *hint, unsigned pct);
 void t_embed_ui_render_prompt_overlay(const char *title, const char *text,
                                       unsigned scroll, bool answer_view,
                                       unsigned selected, unsigned outcome);
 unsigned t_embed_ui_prompt_max_scroll(const char *text);
 void t_embed_ui_invalidate_overlays(void);
+/* D8: newest-first operator action log, already redacted by construction. */
+unsigned t_embed_ui_audit_text(char *out, size_t cap, unsigned max);
 void t_embed_ui_set_frame_flush_suppressed(bool suppressed);
 void t_embed_ui_display_flush(const uint16_t *pixels, unsigned y0, unsigned y1);
 void t_embed_ui_flush_framebuffer(const uint16_t *pixels, unsigned y0, unsigned y1);
