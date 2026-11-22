@@ -26,6 +26,9 @@ class LauncherConsole(unittest.TestCase):
 static char reply[64];
 static void console_reply(const char *text) { snprintf(reply, sizeof reply, "%s", text); }
 static const char *last_reply(void) { return reply; }
+/* The real helper streams the panel over USB; this harness exercises the
+ * console protocol, so it is stubbed. */
+static bool console_send_shot(void) { return false; }
 ''' + slice_ + checks
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "harness.c"

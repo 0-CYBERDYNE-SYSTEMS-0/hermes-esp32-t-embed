@@ -231,6 +231,7 @@ static threat_state_t hunt;
 static threat_log_t hunt_log;
 static unsigned hunt_screen = VIEW_DIAL;
 static uint16_t *viz_fb;          /* PSRAM framebuffer, host-order RGB565 */
+static uint8_t *shot_fb;          /* PSRAM shadow of the panel, big-endian */
 static unsigned viz_drawn_view = VIEW_COUNT; /* view the buffer last held */
 static uint32_t hunt_changed_seen;
 static uint32_t hunt_last_draw_us;
@@ -327,6 +328,10 @@ static esp_err_t write_window(unsigned x, unsigned y, unsigned width,
                               unsigned height, const uint8_t *pixels,
                               size_t bytes) {
     if (!width || !height || x + width > LCD_W || y + height > LCD_H) return ESP_ERR_INVALID_ARG;
+    /* Keep the host-visible shadow in step with every full-width panel write,
+     * so `SHOT?` reports the glass rather than a partial composite. */
+    if (shot_fb && x == 0u && width == LCD_W && bytes >= (size_t)height * LCD_ROW_BYTES)
+        memcpy(shot_fb + (size_t)y * LCD_ROW_BYTES, pixels, (size_t)height * LCD_ROW_BYTES);
     /* TFT_eSPI auto-enables CGRAM_OFFSET for 170x320 panels. Its rotation-3
      * table uses rowstart=35; rotation maps that portrait column gap to Y. */
     const unsigned y_offset = 35u;
@@ -345,6 +350,16 @@ static esp_err_t write_window(unsigned x, unsigned y, unsigned width,
     err = spi_device_polling_transmit(lcd, &start);
     if (err != ESP_OK) return err;
     return tx_raw(pixels, bytes, true);
+}
+
+/* Host-side verification: a shadow of what was last written to the panel, so
+ * `SHOT?` can hand the real glass back to a host instead of a designer's guess. */
+const uint8_t *t_embed_ui_snapshot(unsigned *w, unsigned *h, size_t *bytes) {
+    if (!shot_fb) return NULL;
+    if (w) *w = LCD_W;
+    if (h) *h = LCD_H;
+    if (bytes) *bytes = (size_t)LCD_W * LCD_H * 2u;
+    return shot_fb;
 }
 
 static esp_err_t draw_row(unsigned y, const uint8_t *pixels) {
@@ -670,7 +685,7 @@ static esp_err_t draw_status_bars(const t_embed_ui_view_t *view) {
     char frequency[12], span[16], step[16], state[20];
     snprintf(frequency, sizeof(frequency), "%u", view->frequency_mhz);
     unsigned span_mhz = view->rate_code == 6 ? 16u : view->rate_code == 0 ? 80u : 40u;
-    snprintf(span, sizeof(span), "SPAN %u", span_mhz);
+    snprintf(span, sizeof(span), "SPAN %uM", span_mhz);
     snprintf(step, sizeof(step), "STEP %u MHZ", view->step_mhz);
     size_t frequency_len = strlen(frequency);
     int frequency_x = 61 + (frequency_len < 4u ? (int)((4u - frequency_len) * 6u) : 0);
@@ -1119,6 +1134,11 @@ bool t_embed_ui_init(unsigned initial_frequency_mhz) {
     } else {
         record_failure();
     }
+    /* Panel shadow for `SHOT?`: what the glass actually shows, not what a
+     * document claims it shows. */
+    shot_fb = heap_caps_malloc((size_t)LCD_W * LCD_H * 2u,
+                               MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!shot_fb) record_failure();
     hunt_screen = viz_fb ? VIEW_DIAL : VIEW_SPECTRUM;
     /* Latch encoder-key presses so taps inside a blocking capture window are
      * not lost; degrades silently to level polling if the service is taken. */
@@ -1174,7 +1194,7 @@ void t_embed_ui_render_launcher(unsigned selection) {
         put_text_scanline(62, 8, y, "LAUNCHER", COLOR_DIM);
         chip_scan(y, (int)LCD_W - 6 * 5 - 16, 5u, "READY", COLOR_ACCENT);
         draw_launcher_row(y, selection);
-        footer_hint_scan(y, "TURN SELECT - PRESS LAUNCH", HUNT_BUILD_TAG);
+        footer_hint_scan(y, "TURN TO SELECT - PRESS TO LAUNCH", HUNT_BUILD_TAG);
         record_ui_result(draw_row(y, line));
     }
 }
@@ -1315,6 +1335,32 @@ static unsigned next_view(unsigned v) {
         v = (v + 1u) % VIEW_COUNT;
     } while (!viz_fb && v != VIEW_SPECTRUM);
     return v;
+}
+
+/* D8: the knob's view cycle, reachable from the console so a host can reproduce
+ * exactly what an operator sees. */
+bool t_embed_ui_set_view(const char *name) {
+    if (!name || !stats.ready) return false;
+    for (unsigned i = 0; i < VIEW_COUNT; i++) {
+        const char *want = VIEW_NAMES[i];
+        const char *got = name;
+        bool same = true;
+        while (*want && *got) {
+            char a = *want >= 'a' && *want <= 'z' ? (char)(*want - 32) : *want;
+            char b = *got >= 'a' && *got <= 'z' ? (char)(*got - 32) : *got;
+            if (a != b) { same = false; break; }
+            want++; got++;
+        }
+        if (!same || *want || *got) continue;
+        if (!viz_fb && i != VIEW_SPECTRUM) return false;
+        hunt_screen = i;
+        view_valid = false;
+        hunt_changed_seen = ~hunt.changed;
+        ui_audit_push(VIEW_NAMES[i]);
+        t_embed_ui_invalidate_overlays();
+        return true;
+    }
+    return false;
 }
 
 void t_embed_ui_hunt_json(char *out, size_t cap) {

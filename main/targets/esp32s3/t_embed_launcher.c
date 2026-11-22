@@ -44,6 +44,30 @@ static void console_reply(const char *text) {
     (void)usb_serial_jtag_write_bytes(text, strlen(text), pdMS_TO_TICKS(50));
 }
 
+/* Streams the panel shadow. Split out of console_parse so the console slice the
+ * host tests compile does not need the USB driver. */
+static bool console_send_shot(void) {
+    unsigned w = 0, h = 0;
+    size_t n = 0;
+    const uint8_t *fb = t_embed_ui_snapshot(&w, &h, &n);
+    if (!fb) { console_reply("ERR shot\n"); return false; }
+    char header[48];
+    snprintf(header, sizeof(header), "SHOT %u %u RGB565 %u\n", w, h, (unsigned)n);
+    console_reply(header);
+    /* PSRAM is not a valid TX source for this driver: stage each chunk in
+     * internal RAM or the write returns 0 and the frame is lost. */
+    uint8_t stage[512];
+    for (size_t off = 0; off < n;) {
+        size_t chunk = (n - off) > sizeof(stage) ? sizeof(stage) : (n - off);
+        memcpy(stage, fb + off, chunk);
+        int wrote = usb_serial_jtag_write_bytes(stage, chunk, pdMS_TO_TICKS(1000));
+        if (wrote <= 0) break;
+        off += (size_t)wrote;
+    }
+    console_reply("\n");
+    return true;
+}
+
 /* Returns the app index to launch, or -1 when the line is not a launch. */
 static int console_parse(const char *line) {
     if (!strcmp(line, "PING")) {
@@ -54,6 +78,11 @@ static int console_parse(const char *line) {
         char reply[64];
         snprintf(reply, sizeof(reply), "TEMBED launcher %s\n", HUNT_BUILD_TAG);
         console_reply(reply);
+        return -1;
+    }
+    if (!strcmp(line, "SHOT?")) {
+        /* The panel as last drawn, for host-side verification of the real glass. */
+        (void)console_send_shot();
         return -1;
     }
     static const char *const names[3] = {"SDR", "MIC", "HERMES"};

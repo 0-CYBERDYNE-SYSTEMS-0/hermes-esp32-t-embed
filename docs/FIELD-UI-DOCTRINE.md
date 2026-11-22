@@ -72,6 +72,18 @@ inside the repo rule that diagnostics never emit SSID, password, server URL or p
 
 ## Verification
 
+The panel itself, not a mockup: `SHOT?` streams the framebuffer the device last
+wrote (big-endian RGB565, 320×170), and `tools/shot.py` turns it into a PNG.
+
+```sh
+python3 tools/shot.py --port /dev/cu.usbmodem1101 --out /tmp/panel.png
+python3 tools/shot.py --port ... --command "APP SDR" --command "VIEW SPECTRUM" \
+        --wait 12 --out /tmp/spectrum.png
+```
+
+`VIEW <name>` is the console twin of the knob's view cycle, so a host can put the
+device on any screen before grabbing it. Captures live in `validation/field-ui/`.
+
 Host:
 
 ```sh

@@ -568,6 +568,27 @@ static void handle_command(char *line) {
         reply("\n");
         return;
     }
+    if (!strncmp(line, "VIEW ", 5)) {
+        /* D8: same cycle the knob drives, so a host can reproduce a screen. */
+        reply(t_embed_ui_set_view(line + 5) ? "OK VIEW\n" : "ERR view\n");
+        return;
+    }
+    if (!strcmp(line, "SHOT?")) {
+        /* The panel as last written, so a host can verify the glass instead of
+         * trusting a mockup: "SHOT 320 170 RGB565 <bytes>\n" then raw pixels. */
+        unsigned w = 0, h = 0;
+        size_t n = 0;
+        const uint8_t *fb = t_embed_ui_snapshot(&w, &h, &n);
+        if (!fb) { reply("ERR shot\n"); return; }
+        char header[48];
+        int len = snprintf(header, sizeof(header), "SHOT %u %u RGB565 %u\n",
+                           w, h, (unsigned)n);
+        reply(header);
+        (void)len;
+        (void)send_bytes((const char *)fb, n);
+        reply("\n");
+        return;
+    }
     if (!strcmp(line, "AUDIT?")) {
         /* D8: the operator action log, newest first. Action names only. */
         if (!reply_scratch) { reply("ERR mem\n"); return; }

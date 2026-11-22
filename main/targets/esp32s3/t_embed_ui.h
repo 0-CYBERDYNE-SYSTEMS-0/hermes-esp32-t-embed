@@ -88,11 +88,15 @@ unsigned t_embed_ui_prompt_max_scroll(const char *text);
 void t_embed_ui_invalidate_overlays(void);
 /* D8: newest-first operator action log, already redacted by construction. */
 unsigned t_embed_ui_audit_text(char *out, size_t cap, unsigned max);
+/* The panel as last written: big-endian RGB565, row-major, for `SHOT?`. */
+const uint8_t *t_embed_ui_snapshot(unsigned *w, unsigned *h, size_t *bytes);
 void t_embed_ui_set_frame_flush_suppressed(bool suppressed);
 void t_embed_ui_display_flush(const uint16_t *pixels, unsigned y0, unsigned y1);
 void t_embed_ui_flush_framebuffer(const uint16_t *pixels, unsigned y0, unsigned y1);
 /* Polls the quadrature encoder and keys. Returns true when view state changes. */
 bool t_embed_ui_poll_controls(unsigned *frequency_mhz);
+/* D8: console equivalent of the knob's view cycle ("DIAL", "SPECTRUM", ...). */
+bool t_embed_ui_set_view(const char *name);
 bool t_embed_ui_capture_due(int64_t now_us);
 unsigned t_embed_ui_rate_code(void);
 bool t_embed_ui_paused(void);
