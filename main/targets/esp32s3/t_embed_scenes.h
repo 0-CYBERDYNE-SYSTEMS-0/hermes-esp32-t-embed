@@ -18,7 +18,15 @@ typedef struct {
     uint32_t now_ms;          /* esp_timer ms, drives sweeps and pulses */
     uint32_t now_s;           /* seconds, same origin as threat_log_t.ev[].t_s */
     int target_idx;           /* pinned slot, -1 = strongest */
+    uint32_t age_ms;          /* age of the data behind this frame */
+    uint8_t link;             /* SCENE_LINK_* */
 } scene_frame_t;
+
+/* D2/D3: how old the data may get before the screen must say so. */
+#define SCENE_STALE_MS 1500u
+#define SCENE_LINK_LIVE 0u
+#define SCENE_LINK_STALE 1u
+#define SCENE_LINK_PAUSED 2u
 
 uint8_t scene_verdict(const threat_state_t *h, unsigned *new_n, unsigned *tracked_n);
 void scene_chrome(uint16_t *fb, const scene_frame_t *f, const char *view_name,

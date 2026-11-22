@@ -55,7 +55,7 @@ uint8_t scene_verdict(const threat_state_t *h, unsigned *new_n, unsigned *tracke
 
 void scene_chrome(uint16_t *fb, const scene_frame_t *f, const char *view_name,
                   unsigned view_index, unsigned view_count) {
-    char buf[24];
+    char buf[40], state[20];
     for (unsigned y = 0; y < 22u; y++)
         for (unsigned x = 0; x < VIZ_W; x++) fb[y * VIZ_W + x] = VIZ_PANEL;
 
@@ -71,8 +71,31 @@ void scene_chrome(uint16_t *fb, const scene_frame_t *f, const char *view_name,
     viz_text(fb, 96, 4, buf, VIZ_TEXT, 2);
     viz_text(fb, 96 + (int)strlen(buf) * 12 + 4, 9, "MHZ", VIZ_DIM, 1);
 
-    snprintf(buf, sizeof(buf), "%s %u/%u", view_name, view_index + 1u, view_count);
-    viz_text(fb, (int)VIZ_W - (int)strlen(buf) * 6 - 6, 7, buf, VIZ_ACCENT, 1);
+    /* Which view is this — same slot in every view so it never moves. The page
+     * dots carry the position, so the name stands alone and cannot collide with
+     * the freshness field. */
+    viz_text(fb, 170, 7, view_name, VIZ_ACCENT, 1);
+
+    /* D2/D3: freshness and link state, right-aligned, never hidden behind a menu.
+     * Clamped to two digits so the field keeps its width on the glass. */
+    unsigned age_s = (unsigned)(f->age_ms / 1000u);
+    if (age_s > 99u) age_s = 99u;
+    unsigned age_t = (unsigned)((f->age_ms % 1000u) / 100u);
+    const char *word = f->link == SCENE_LINK_STALE ? "STALE"
+                     : f->link == SCENE_LINK_PAUSED ? "PAUSED" : "LIVE";
+    uint16_t sc = f->link == SCENE_LINK_STALE ? VIZ_RED
+                : f->link == SCENE_LINK_PAUSED ? VIZ_AMBER : VIZ_ACCENT;
+    snprintf(state, sizeof(state), "%s %u.%uS", word, age_s, age_t);
+    viz_text(fb, (int)VIZ_W - (int)strlen(state) * 6 - 6, 7, state, sc, 1);
+
+    /* Stale is a state, not a lie: name it across the top of the body and stop
+     * pretending the last frame is current. */
+    if (f->link == SCENE_LINK_STALE) {
+        snprintf(buf, sizeof(buf), "NO FEED - LAST %u.%uS - FROZEN", age_s, age_t);
+        for (unsigned y = 22u; y < 34u; y++)
+            for (unsigned x = 0; x < VIZ_W; x++) viz_put(fb, (int)x, (int)y, VIZ_RED);
+        viz_text(fb, 6, 24, buf, VIZ_PANEL, 1);
+    }
 
     for (unsigned i = 0; i < view_count; i++) {
         uint16_t c = i == view_index ? VIZ_ACCENT : VIZ_GRID;

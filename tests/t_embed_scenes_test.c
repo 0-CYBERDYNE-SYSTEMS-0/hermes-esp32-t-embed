@@ -47,11 +47,37 @@ int main(void) {
     /* chrome: chip is filled with the verdict colour, body is untouched */
     scene_frame_t f = { .frequency_khz = 2437000u, .verdict = THREAT_LEVEL_CONCERN,
                         .baseline_valid = 1, .new_n = 1, .tracked_n = 2,
-                        .now_ms = 0, .now_s = 0, .target_idx = -1 };
+                        .now_ms = 0, .now_s = 0, .target_idx = -1,
+                        .age_ms = 300u, .link = SCENE_LINK_LIVE };
     clear_fb();
     scene_chrome(fb, &f, "DIAL", 0u, 7u);
     assert(fb[10 * VIZ_W + 8] == VIZ_RED);
     assert(fb[100 * VIZ_W + 8] == 0u);
+
+    /* D2/D3: a live frame leaves the body alone; a stale frame names itself. */
+    assert(fb[26 * VIZ_W + 8] == 0u);
+    f.link = SCENE_LINK_STALE;
+    f.age_ms = 12400u;
+    clear_fb();
+    scene_chrome(fb, &f, "DIAL", 0u, 7u);
+    assert(fb[26 * VIZ_W + 8] == VIZ_RED);       /* banner over the body */
+    assert(fb[30 * VIZ_W + 300] == VIZ_RED);     /* full width, not a chip */
+    /* the state word is drawn in red in the header, right of the view name */
+    unsigned red_header = 0;
+    for (unsigned y = 4; y < 18; y++)
+        for (unsigned x = 240; x < 316; x++)
+            if (fb[y * VIZ_W + x] == VIZ_RED) red_header++;
+    assert(red_header > 0u);
+    /* and a live frame must not paint red in that field */
+    f.link = SCENE_LINK_LIVE;
+    f.age_ms = 300u;
+    clear_fb();
+    scene_chrome(fb, &f, "DIAL", 0u, 7u);
+    red_header = 0;
+    for (unsigned y = 4; y < 18; y++)
+        for (unsigned x = 240; x < 316; x++)
+            if (fb[y * VIZ_W + x] == VIZ_RED) red_header++;
+    assert(red_header == 0u);
 
     /* DIAL: pixel (153,141) is radius 61.4 at angle 120.3 deg from (100,110).
      * Filled at full scale (fill runs to 135 deg), unfilled at zero (fill ends at -135). */
