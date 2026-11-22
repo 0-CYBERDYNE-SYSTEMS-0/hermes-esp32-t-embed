@@ -42,7 +42,9 @@ def main():
         parser.error(f'Output already exists: {output}; choose a fresh artifact directory')
     use_component_manager = profile.get('component_manager', False)
     env = dict(os.environ, IDF_PY_BUILD_JOBS=str(args.jobs),
-               IDF_COMPONENT_MANAGER='1' if use_component_manager else '0')
+               IDF_COMPONENT_MANAGER='1' if use_component_manager else '0',
+               # D1/D9: the build tag must reach the glass, not just build-info.json.
+               FIRMWARE_VERSION=args.version)
     command = [sys.executable, str(Path(sdk) / 'tools/idf.py')]
     if profile['preview']:
         command.append('--preview')
