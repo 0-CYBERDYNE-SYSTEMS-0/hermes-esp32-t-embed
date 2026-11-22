@@ -8,10 +8,13 @@ timestamped logs, top-spike tables, and an HTML report.
 
 The device runs the `t-embed` launcher build from this repo's CI
 (`firmware-t-embed` artifact): knob-driven launcher (ESP-SDR / USB MICROPHONE /
-HERMES). ESP-SDR opens on the HUNT screen; knob press cycles views (HUNT /
-DIAL / RADAR / LADDER / BLOOM / SPECTRUM / TIMELINE / INFO), hold opens the menu. The USB serial
-CLI answers regardless of what's on glass (`HUNT?`, `LOG?`, `BASELINE
-SAVE|CLEAR`). The INFO screen shows the exact git SHA of the running build.
+HERMES). ESP-SDR opens on the DIAL screen; knob press cycles views (DIAL /
+RADAR / LADDER / BLOOM / SPECTRUM / TIMELINE / INFO), hold opens the menu. The USB serial
+CLI answers regardless of what's on glass (`HUNT?`, `LOG?`, `AUDIT?`, `BASELINE
+SAVE|CLEAR`). The INFO screen shows the exact git SHA of the running build and the
+last operator action with its sequence number. Every view carries a state field —
+`LIVE n.nS`, `PAUSED n.nS` or `STALE n.nS` — and a stale feed is named on the
+glass, never left looking live.
 
 Rollback: flash a full-flash restore-point backup (e.g.
 `restore-6831eb2-20261102.bin`, taken with `esptool read-flash 0x0 0x1000000`)

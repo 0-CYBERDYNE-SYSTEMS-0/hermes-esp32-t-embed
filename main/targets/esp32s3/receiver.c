@@ -568,6 +568,17 @@ static void handle_command(char *line) {
         reply("\n");
         return;
     }
+    if (!strcmp(line, "AUDIT?")) {
+        /* D8: the operator action log, newest first. Action names only. */
+        if (!reply_scratch) { reply("ERR mem\n"); return; }
+        unsigned n = t_embed_ui_audit_text(reply_scratch, REPLY_SCRATCH_CAP, 8u);
+        if (!n) {
+            reply("AUDIT 0\n");
+        } else {
+            reply(reply_scratch);
+        }
+        return;
+    }
     if (!strcmp(line, "LOG?")) {
         if (!reply_scratch) { reply("ERR mem\n"); return; }
         t_embed_ui_log_json(reply_scratch, REPLY_SCRATCH_CAP);
