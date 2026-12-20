@@ -157,7 +157,21 @@ void App::load_identity() {
   key_.clear();
   std::fill(access_token_.begin(), access_token_.end(), '\0');
   access_token_.clear();
-  std::string stored = key_slot_.empty() ? std::string() : setting(key_slot_);
+  std::string stored;
+  bool key_read_failed = false;
+  if (!key_slot_.empty() && hal_.storage) {
+    if (auto v = hal_.storage->get(key_slot_)) stored = std::move(*v);
+    else key_read_failed = hal_.storage->read_failed();
+  }
+  if (key_read_failed) {
+    // Preserve stored pairing key on transient read error; fail closed with an ephemeral key
+    // and no access token instead of overwriting storage.
+    key_.assign(32, 0);
+    hal_.system->random_bytes(key_.data(), key_.size());
+    device_id_ = proto::device_id_for_key(key_.data(), key_.size());
+    log(LogLevel::Warn, "storage read failed; using ephemeral device key");
+    return;
+  }
   if (stored.empty() || !crypto::base64_decode(stored, key_) || key_.size() != 32) {
     key_.assign(32, 0);
     hal_.system->random_bytes(key_.data(), key_.size());
@@ -1617,8 +1631,12 @@ std::string App::console(std::string_view raw) {
         hal_.storage->erase("device_key");
         hal_.storage->erase("token");
         auto rem_key = hal_.storage->get("device_key");
+        bool key_err = !rem_key && hal_.storage->read_failed();
         auto rem_tok = hal_.storage->get("token");
-        bool still_present = (rem_key && !rem_key->empty()) || (rem_tok && !rem_tok->empty());
+        bool tok_err = !rem_tok && hal_.storage->read_failed();
+        bool still_present = key_err || tok_err ||
+                             (rem_key && !rem_key->empty()) ||
+                             (rem_tok && !rem_tok->empty());
         if (rem_key) std::fill(rem_key->begin(), rem_key->end(), '\0');
         if (rem_tok) std::fill(rem_tok->begin(), rem_tok->end(), '\0');
         if (still_present) return "@error failed to clear credentials";

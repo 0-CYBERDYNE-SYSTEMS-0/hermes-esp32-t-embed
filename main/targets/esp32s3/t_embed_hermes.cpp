@@ -86,6 +86,9 @@ public:
 
     bool ready() const { return ready_; }
     esp_err_t last_error() const { return last_error_; }
+    bool read_failed() const override {
+        return last_error_ != ESP_OK && last_error_ != ESP_ERR_NVS_NOT_FOUND;
+    }
 
     std::optional<std::string> get(std::string_view key) override {
         nvs_handle_t handle;
@@ -194,6 +197,59 @@ public:
         }
         last_error_ = error;
         return error == ESP_OK;
+    }
+
+    bool ensure_legacy_bound(std::string_view url) {
+        if (url.empty() || url.size() > 255) return true;
+        auto legacy_key = get("device_key");
+        if (!legacy_key && read_failed()) return false;
+        auto legacy_tok = get("token");
+        if (!legacy_tok && read_failed()) {
+            if (legacy_key) wipe(*legacy_key);
+            return false;
+        }
+        bool has_legacy = (legacy_key && !legacy_key->empty()) ||
+                          (legacy_tok && !legacy_tok->empty());
+        if (legacy_key) wipe(*legacy_key);
+        if (legacy_tok) wipe(*legacy_tok);
+        if (!has_legacy) return true;
+        auto bound = get("leg_srv");
+        if (!bound && read_failed()) return false;
+        if (bound && !bound->empty()) {
+            wipe(*bound);
+            return true;
+        }
+        if (bound) wipe(*bound);
+        set("leg_srv", url);
+        return last_error_ == ESP_OK;
+    }
+
+    bool persist_active_server(std::string_view target_url) {
+        auto prev = get("server");
+        if (!prev && read_failed()) return false;
+        bool bound_ok = true;
+        if (prev && !prev->empty()) {
+            bound_ok = ensure_legacy_bound(*prev);
+        } else {
+            auto legacy_key = get("device_key");
+            if (!legacy_key && read_failed()) bound_ok = false;
+            auto legacy_tok = bound_ok ? get("token") : std::nullopt;
+            if (bound_ok && !legacy_tok && read_failed()) bound_ok = false;
+            bool has_legacy = (legacy_key && !legacy_key->empty()) ||
+                              (legacy_tok && !legacy_tok->empty());
+            if (legacy_key) wipe(*legacy_key);
+            if (legacy_tok) wipe(*legacy_tok);
+            if (bound_ok && has_legacy) {
+                auto owner = get("leg_srv");
+                if (!owner && read_failed()) bound_ok = false;
+                else if (!owner || owner->empty()) bound_ok = erase_legacy_identity();
+                if (owner) wipe(*owner);
+            }
+        }
+        if (prev) wipe(*prev);
+        if (!bound_ok) return false;
+        set("server", target_url);
+        return last_error_ == ESP_OK;
     }
 
     bool bind_legacy_identity(std::string_view url) {
@@ -1186,7 +1242,9 @@ private:
                 app.set_identity_keys("device_key", "token");
             }
         } else if (previous_slot != 0u) {
-            app.set_identity_keys("", "");
+            audio_.abort();
+            clear_prompt_guard();
+            app.set_server(active_server_url_, {}, "", "");
         }
         app.set_server_label(active_name);
     }
@@ -1198,10 +1256,7 @@ private:
             app.online() && app.paired()) {
             app.set_server_label(target.name);
             if (!active_server_saved_) {
-                // Bind any remaining legacy credentials to their original URL before switching `server`.
-                if (!active_server_url_.empty()) (void)storage_.bind_legacy_identity(active_server_url_);
-                storage_.set("server", target.url);
-                active_server_saved_ = storage_.last_error() == ESP_OK;
+                active_server_saved_ = storage_.persist_active_server(target.url);
                 if (!active_server_saved_) {
                     server_notice_ = "SETTING NOT SAVED";
                     t_embed_ui_invalidate_overlays();
@@ -1212,10 +1267,7 @@ private:
             if (close_menu) local_view_ = LocalView::None;
             return true;
         }
-        // Bind any remaining legacy credentials to their original URL before switching `server`.
-        if (!active_server_url_.empty()) (void)storage_.bind_legacy_identity(active_server_url_);
-        storage_.set("server", target.url);
-        bool saved_ok = storage_.last_error() == ESP_OK;
+        bool saved_ok = storage_.persist_active_server(target.url);
         active_server_saved_ = saved_ok;
         active_server_url_ = target.url;
         audio_.abort();
@@ -1780,13 +1832,20 @@ private:
                 return false;
             }
             auto previous = storage_.get("server");
+            if (!previous && storage_.read_failed()) {
+                wipe(url);
+                write_usb("ERR SERVER SAVE FAILED");
+                return false;
+            }
             bool server_changed = !previous || previous->empty() || *previous != url;
             if (previous) wipe(*previous);
             auto legacy_owner = storage_.get("leg_srv");
-            bool owner_read_err = !legacy_owner && storage_.last_error() != ESP_OK &&
-                                  storage_.last_error() != ESP_ERR_NVS_NOT_FOUND;
-            bool owner_mismatch = owner_read_err ||
-                                  (legacy_owner && !legacy_owner->empty() && *legacy_owner != url);
+            if (!legacy_owner && storage_.read_failed()) {
+                wipe(url);
+                write_usb("ERR SERVER SAVE FAILED");
+                return false;
+            }
+            bool owner_mismatch = legacy_owner && !legacy_owner->empty() && *legacy_owner != url;
             if (legacy_owner) wipe(*legacy_owner);
             if (server_changed || owner_mismatch) {
                 if (!storage_.erase_legacy_identity()) {

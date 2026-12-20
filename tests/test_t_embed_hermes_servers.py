@@ -338,12 +338,16 @@ int main() {
     app.set_voice_replies_enabled(false);
     assert(app.model().title == "TEXT | Host Two");
 
-    // Deleting all slots returns to the empty placeholder view, erases slot keys, and clears title override.
+    // Deleting all slots returns to the empty placeholder view, erases slot keys, drops live
+    // session/credentials to an ephemeral key, and clears title override.
+    const std::string id_before_delete = app.device_id();
+    const unsigned closes_before_delete = transport.closes;
     b.local_view_ = LocalView::ServerSelect;
     for (size_t i = 1; i <= 6; ++i) assert(b.storage_.erase_server_slot(i));
     assert(saved.find("srv1_key") == saved.end() && saved.find("srv1_tok") == saved.end());
     b.load_servers(app);
     assert(b.servers_.empty() && b.active_server_slot_ == 0);
+    assert(app.device_id() != id_before_delete && transport.closes > closes_before_delete);
     assert(app.model().title == "TEXT | T-Embed");
     b.render_local_view(app);
     assert(drawn_items.size() == 2 && drawn_items[0] == "USE USB: SERVER 1-8" && drawn_items[1] == "BACK");
@@ -573,6 +577,50 @@ int main() {
     assert(saved["srv1_key"] == orig_key_b64 && saved["srv1_tok"] == "mig-secret-token");
     assert(saved.find("device_key") == saved.end() && saved.find("token") == saved.end());
     assert(saved.find("leg_srv") == saved.end());
+
+    // Regression 8: Transient read failure during load_identity() preserves stored pairing key
+    // and uses an ephemeral identity without sending any token.
+    saved.clear();
+    saved["server"] = "wss://readerr.example/gadget";
+    saved["device_key"] = orig_key_b64;
+    saved["token"] = "readerr-token";
+    Board b_rerr;
+    assert(b_rerr.storage_.initialize());
+    TrackingTransport t_rerr;
+    hg::Hal h_rerr = t_rerr.hal();
+    h_rerr.storage = &b_rerr.storage_;
+    hg::App app_rerr(h_rerr, profile);
+    read_error = ESP_ERR_INVALID_STATE;
+    app_rerr.begin();
+    read_error = 0;
+    assert(saved["device_key"] == orig_key_b64 && saved["token"] == "readerr-token");
+    app_rerr.set_server("wss://readerr.example/gadget", {}, "device_key", "token");
+    assert(saved["device_key"] == orig_key_b64);
+
+    // Regression 9: Failed legacy binding during select_server_slot() does NOT persist server=B,
+    // preventing B from claiming A's unbound legacy credentials on reboot.
+    saved.clear();
+    saved["server"] = "wss://unbound-a.example/gadget";
+    saved["device_key"] = orig_key_b64;
+    saved["token"] = "unbound-a-tok";
+    Board b_bind;
+    assert(b_bind.storage_.initialize());
+    assert(b_bind.storage_.set_server_slot(1, "Slot B", "wss://slot-b.example/gadget"));
+    TrackingTransport t_bind;
+    hg::Hal h_bind = t_bind.hal();
+    h_bind.storage = &b_bind.storage_;
+    hg::App app_bind(h_bind, profile);
+    b_bind.active_server_url_ = "wss://unbound-a.example/gadget";
+    b_bind.load_servers(app_bind, false);
+    write_error = ESP_ERR_INVALID_STATE;
+    assert(!b_bind.select_server_slot(app_bind, 0, true));
+    write_error = 0;
+    assert(saved["server"] == "wss://unbound-a.example/gadget");
+    assert(saved.find("leg_srv") == saved.end());
+    // Retry once writable: binds leg_srv to A BEFORE writing server=B.
+    assert(b_bind.storage_.persist_active_server("wss://slot-b.example/gadget"));
+    assert(saved["leg_srv"] == "wss://unbound-a.example/gadget");
+    assert(saved["server"] == "wss://slot-b.example/gadget");
 }
 '''
         with tempfile.TemporaryDirectory() as tmp:
