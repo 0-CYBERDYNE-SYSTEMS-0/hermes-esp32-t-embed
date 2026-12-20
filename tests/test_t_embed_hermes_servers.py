@@ -642,7 +642,7 @@ int main() {
     assert(saved["device_key"] == orig_key_b64 && saved["token"] == "boot-a-token");
 
     // Regression 9: Failed legacy binding during select_server_slot() does NOT persist server=B,
-    // preventing B from claiming A's unbound legacy credentials on reboot.
+    // and a subsequent load_servers(false) must NOT bind A's legacy creds to unsaved live URL B.
     saved.clear();
     saved["server"] = "wss://unbound-a.example/gadget";
     saved["device_key"] = orig_key_b64;
@@ -661,10 +661,24 @@ int main() {
     write_error = 0;
     assert(saved["server"] == "wss://unbound-a.example/gadget");
     assert(saved.find("leg_srv") == saved.end());
+    // Reloading slots while B is unsaved must NEVER claim A's legacy credentials for B:
+    b_bind.load_servers(app_bind, false);
+    assert(saved.find("leg_srv") == saved.end());
+    assert(saved["device_key"] == orig_key_b64 && saved["token"] == "unbound-a-tok");
+    assert(saved.find("srv1_tok") == saved.end());
     // Retry once writable: binds leg_srv to A BEFORE writing server=B.
     assert(b_bind.storage_.persist_active_server("wss://slot-b.example/gadget"));
     assert(saved["leg_srv"] == "wss://unbound-a.example/gadget");
     assert(saved["server"] == "wss://slot-b.example/gadget");
+    // erase_legacy_identity must commit device_key/token erasure BEFORE erasing leg_srv:
+    nvs_ops.clear();
+    assert(b_bind.storage_.erase_legacy_identity());
+    size_t tok_er_idx = 0, leg_er_idx = 0;
+    for (size_t i = 0; i < nvs_ops.size(); ++i) {
+        if (nvs_ops[i] == "erase:token") tok_er_idx = i;
+        if (nvs_ops[i] == "erase:leg_srv") leg_er_idx = i;
+    }
+    assert(tok_er_idx < leg_er_idx);
 }
 '''
         with tempfile.TemporaryDirectory() as tmp:

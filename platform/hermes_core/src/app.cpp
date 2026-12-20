@@ -1645,6 +1645,11 @@ std::string App::console(std::string_view raw) {
       }
       if (value.empty()) hal_.storage->erase(key);
       else hal_.storage->set(key, value);
+      auto saved_srv = hal_.storage->get(key);
+      bool save_ok = !hal_.storage->read_failed() &&
+                     (value.empty() ? (!saved_srv || saved_srv->empty())
+                                    : (saved_srv && *saved_srv == value));
+      if (!save_ok) return "@error failed to save server";
       if (changed) {
         set_server(effective, {}, "device_key", "token");
       } else {

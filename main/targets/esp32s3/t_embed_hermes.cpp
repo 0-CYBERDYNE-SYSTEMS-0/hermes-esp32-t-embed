@@ -185,14 +185,20 @@ public:
         nvs_handle_t handle;
         esp_err_t error = open("device_key", NVS_READWRITE, &handle);
         if (error == ESP_OK) {
+            // Erase and commit device_key and token BEFORE removing leg_srv so surviving
+            // credentials can never become unbound and claimable by another gateway.
             esp_err_t e1 = nvs_erase_key(handle, "device_key");
             if (e1 == ESP_ERR_NVS_NOT_FOUND) e1 = ESP_OK;
             esp_err_t e2 = nvs_erase_key(handle, "token");
             if (e2 == ESP_ERR_NVS_NOT_FOUND) e2 = ESP_OK;
-            esp_err_t e3 = nvs_erase_key(handle, "leg_srv");
-            if (e3 == ESP_ERR_NVS_NOT_FOUND) e3 = ESP_OK;
-            error = e1 != ESP_OK ? e1 : (e2 != ESP_OK ? e2 : e3);
+            error = e1 != ESP_OK ? e1 : e2;
             if (error == ESP_OK) error = nvs_commit(handle);
+            if (error == ESP_OK) {
+                esp_err_t e3 = nvs_erase_key(handle, "leg_srv");
+                if (e3 == ESP_ERR_NVS_NOT_FOUND) e3 = ESP_OK;
+                error = e3;
+                if (error == ESP_OK) error = nvs_commit(handle);
+            }
             nvs_close(handle);
         }
         last_error_ = error;
@@ -276,6 +282,12 @@ public:
             return matches ? LegacyBind::Matches : LegacyBind::Mismatch;
         }
         if (bound) wipe(*bound);
+        // Only bind unowned legacy credentials against the verified persisted `server` URL.
+        auto persisted = get("server");
+        if (!persisted && read_failed()) return LegacyBind::StorageError;
+        bool persisted_matches = persisted && *persisted == url;
+        if (persisted) wipe(*persisted);
+        if (!persisted_matches) return LegacyBind::Mismatch;
         set("leg_srv", url);
         return last_error_ == ESP_OK ? LegacyBind::Matches : LegacyBind::StorageError;
     }
@@ -348,10 +360,14 @@ public:
                 if (e1 == ESP_ERR_NVS_NOT_FOUND) e1 = ESP_OK;
                 esp_err_t e2 = nvs_erase_key(handle, "token");
                 if (e2 == ESP_ERR_NVS_NOT_FOUND) e2 = ESP_OK;
-                esp_err_t e3 = nvs_erase_key(handle, "leg_srv");
-                if (e3 == ESP_ERR_NVS_NOT_FOUND) e3 = ESP_OK;
-                error = e1 != ESP_OK ? e1 : (e2 != ESP_OK ? e2 : e3);
+                error = e1 != ESP_OK ? e1 : e2;
                 if (error == ESP_OK) error = nvs_commit(handle);
+                if (error == ESP_OK) {
+                    esp_err_t e3 = nvs_erase_key(handle, "leg_srv");
+                    if (e3 == ESP_ERR_NVS_NOT_FOUND) e3 = ESP_OK;
+                    error = e3;
+                    if (error == ESP_OK) error = nvs_commit(handle);
+                }
             }
             nvs_close(handle);
         }
@@ -1221,9 +1237,12 @@ private:
             // pair a later reread of `server` with another gateway's legacy credentials.
             app.set_identity_keys("", "");
         } else if (active_server_slot_ != 0u) {
-            auto bind = storage_.bind_legacy_identity(active_server_url_);
-            bool migrated = bind != HermesStorage::LegacyBind::Matches ||
-                            storage_.migrate_legacy_identity(active_server_slot_, active_server_url_);
+            bool migrated = true;
+            if (active_server_saved_) {
+                auto bind = storage_.bind_legacy_identity(active_server_url_);
+                migrated = bind != HermesStorage::LegacyBind::Matches ||
+                           storage_.migrate_legacy_identity(active_server_slot_, active_server_url_);
+            }
             if (migrated) {
                 char key_name[12], tok_name[12];
                 HermesStorage::server_identity_keys(active_server_slot_, active_gen,
@@ -1817,7 +1836,10 @@ private:
                         return false;
                     }
                 }
-                if (!active_server_url_.empty()) (void)storage_.ensure_legacy_bound(active_server_url_);
+                if (auto persisted = storage_.get("server"); persisted && !persisted->empty()) {
+                    (void)storage_.ensure_legacy_bound(*persisted);
+                    wipe(*persisted);
+                }
                 bool saved = storage_.set_server_slot(slot, name, url);
                 wipe(url);
                 if (!saved) {
