@@ -161,14 +161,21 @@ public:
         std::snprintf(key, sizeof(key), "srv%u", static_cast<unsigned>(slot));
     }
 
-    static void server_identity_keys(size_t slot, char (&key_name)[12], char (&tok_name)[12]) {
+    static void server_identity_keys(size_t slot, uint8_t gen,
+                                     char (&key_name)[12], char (&tok_name)[12]) {
         if (slot >= 1 && slot <= kMaxServers) {
-            std::snprintf(key_name, sizeof(key_name), "srv%u_key", static_cast<unsigned>(slot));
-            std::snprintf(tok_name, sizeof(tok_name), "srv%u_tok", static_cast<unsigned>(slot));
+            std::snprintf(key_name, sizeof(key_name), gen ? "srv%u_key1" : "srv%u_key",
+                          static_cast<unsigned>(slot));
+            std::snprintf(tok_name, sizeof(tok_name), gen ? "srv%u_tok1" : "srv%u_tok",
+                          static_cast<unsigned>(slot));
         } else {
             std::snprintf(key_name, sizeof(key_name), "device_key");
             std::snprintf(tok_name, sizeof(tok_name), "token");
         }
+    }
+
+    static void server_identity_keys(size_t slot, char (&key_name)[12], char (&tok_name)[12]) {
+        server_identity_keys(slot, 0u, key_name, tok_name);
     }
 
     bool erase_legacy_identity() {
@@ -214,8 +221,14 @@ public:
             last_error_ = ESP_ERR_INVALID_ARG;
             return false;
         }
+        std::string slot_name, slot_url;
+        uint8_t gen = 0;
+        bool found = get_server_slot(slot, slot_name, slot_url, gen);
+        bool slot_matches = found && slot_url == target_url;
+        wipe(slot_url);
+        if (!slot_matches) return false;
         char key_name[12], tok_name[12];
-        server_identity_keys(slot, key_name, tok_name);
+        server_identity_keys(slot, gen, key_name, tok_name);
         if (auto existing = get(key_name); existing && !existing->empty()) {
             wipe(*existing);
             return true;
@@ -268,32 +281,54 @@ public:
             return false;
         }
         std::string old_name, old_url;
-        bool had_slot = get_server_slot(slot, old_name, old_url);
-        bool url_changed = had_slot && old_url != url;
+        uint8_t old_gen = 0;
+        bool had_slot = get_server_slot(slot, old_name, old_url, old_gen);
+        bool same_url = had_slot && old_url == url;
         wipe(old_url);
-        char key[8], key_name[12], tok_name[12];
+        uint8_t next_gen = same_url ? old_gen : (had_slot ? static_cast<uint8_t>(old_gen ^ 1u) : 0u);
+        char key[8], next_key[12], next_tok[12], old_key[12], old_tok[12];
         server_key(slot, key);
-        server_identity_keys(slot, key_name, tok_name);
+        server_identity_keys(slot, next_gen, next_key, next_tok);
+        server_identity_keys(slot, old_gen, old_key, old_tok);
         std::string record;
-        record.reserve(name.size() + 1 + url.size());
+        record.reserve(name.size() + 1 + url.size() + 2);
         record.append(name);
         record.push_back('\n');
         record.append(url);
+        record.push_back('\n');
+        record.push_back(next_gen ? '1' : '0');
         nvs_handle_t handle;
         esp_err_t error = open(key, NVS_READWRITE, &handle);
         if (error == ESP_OK) {
-            // Erase and commit the previous gateway's credentials BEFORE writing the new URL
-            // so power loss or erase failure can never pair the new URL with old credentials.
-            if (url_changed) {
-                esp_err_t e1 = nvs_erase_key(handle, key_name);
+            // Prepare clean credential keys for next_gen BEFORE writing srvN:
+            // - For a new slot, wipe both generations to clear any orphaned credentials.
+            // - For URL replacement, wipe only the inactive next_gen so a failed srvN write
+            //   leaves the existing URL and old_gen pairing completely intact.
+            if (!same_url) {
+                esp_err_t e1 = nvs_erase_key(handle, next_key);
                 if (e1 == ESP_ERR_NVS_NOT_FOUND) e1 = ESP_OK;
-                esp_err_t e2 = nvs_erase_key(handle, tok_name);
+                esp_err_t e2 = nvs_erase_key(handle, next_tok);
                 if (e2 == ESP_ERR_NVS_NOT_FOUND) e2 = ESP_OK;
                 error = e1 != ESP_OK ? e1 : e2;
+                if (error == ESP_OK && !had_slot) {
+                    char alt_key[12], alt_tok[12];
+                    server_identity_keys(slot, 1u, alt_key, alt_tok);
+                    esp_err_t e3 = nvs_erase_key(handle, alt_key);
+                    if (e3 == ESP_ERR_NVS_NOT_FOUND) e3 = ESP_OK;
+                    esp_err_t e4 = nvs_erase_key(handle, alt_tok);
+                    if (e4 == ESP_ERR_NVS_NOT_FOUND) e4 = ESP_OK;
+                    error = e3 != ESP_OK ? e3 : e4;
+                }
                 if (error == ESP_OK) error = nvs_commit(handle);
             }
             if (error == ESP_OK) error = nvs_set_str(handle, key, record.c_str());
             if (error == ESP_OK) error = nvs_commit(handle);
+            if (error == ESP_OK && had_slot && !same_url) {
+                // Best-effort cleanup of retired old_gen credentials after atomic cutover.
+                (void)nvs_erase_key(handle, old_key);
+                (void)nvs_erase_key(handle, old_tok);
+                (void)nvs_commit(handle);
+            }
             nvs_close(handle);
         }
         wipe(record);
@@ -315,29 +350,41 @@ public:
             last_error_ = ESP_ERR_INVALID_ARG;
             return false;
         }
-        char key[8], key_name[12], tok_name[12];
+        char key[8], k0[12], t0[12], k1[12], t1[12];
         server_key(slot, key);
-        server_identity_keys(slot, key_name, tok_name);
+        server_identity_keys(slot, 0u, k0, t0);
+        server_identity_keys(slot, 1u, k1, t1);
         nvs_handle_t handle;
         esp_err_t error = open(key, NVS_READWRITE, &handle);
         if (error == ESP_OK) {
-            esp_err_t e0 = nvs_erase_key(handle, key);
-            if (e0 == ESP_ERR_NVS_NOT_FOUND) e0 = ESP_OK;
-            esp_err_t e1 = nvs_erase_key(handle, key_name);
+            // Erase and commit all credentials BEFORE removing srvN so power loss cannot leave
+            // orphaned credentials behind a deleted slot record.
+            esp_err_t e1 = nvs_erase_key(handle, k0);
             if (e1 == ESP_ERR_NVS_NOT_FOUND) e1 = ESP_OK;
-            esp_err_t e2 = nvs_erase_key(handle, tok_name);
+            esp_err_t e2 = nvs_erase_key(handle, t0);
             if (e2 == ESP_ERR_NVS_NOT_FOUND) e2 = ESP_OK;
-            error = e0 != ESP_OK ? e0 : (e1 != ESP_OK ? e1 : e2);
+            esp_err_t e3 = nvs_erase_key(handle, k1);
+            if (e3 == ESP_ERR_NVS_NOT_FOUND) e3 = ESP_OK;
+            esp_err_t e4 = nvs_erase_key(handle, t1);
+            if (e4 == ESP_ERR_NVS_NOT_FOUND) e4 = ESP_OK;
+            error = e1 != ESP_OK ? e1 : (e2 != ESP_OK ? e2 : (e3 != ESP_OK ? e3 : e4));
             if (error == ESP_OK) error = nvs_commit(handle);
+            if (error == ESP_OK) {
+                esp_err_t e0 = nvs_erase_key(handle, key);
+                if (e0 == ESP_ERR_NVS_NOT_FOUND) e0 = ESP_OK;
+                error = e0;
+                if (error == ESP_OK) error = nvs_commit(handle);
+            }
             nvs_close(handle);
         }
         last_error_ = error;
         return error == ESP_OK;
     }
 
-    bool get_server_slot(size_t slot, std::string &name, std::string &url) {
+    bool get_server_slot(size_t slot, std::string &name, std::string &url, uint8_t &identity_gen) {
         name.clear();
         url.clear();
+        identity_gen = 0;
         if (slot < 1 || slot > kMaxServers) {
             last_error_ = ESP_ERR_INVALID_ARG;
             return false;
@@ -347,15 +394,35 @@ public:
         auto record = get(key);
         if (!record) return false;
         size_t sep = record->find('\n');
-        if (sep == std::string::npos || sep == 0 || sep > kMaxServerNameBytes ||
-            sep + 1 >= record->size() || record->size() - sep - 1 > 255) {
+        if (sep == std::string::npos || sep == 0 || sep > kMaxServerNameBytes) {
             wipe(*record);
             return false;
         }
+        size_t sep2 = record->find('\n', sep + 1);
+        size_t url_len = sep2 == std::string::npos ? (record->size() - sep - 1) : (sep2 - sep - 1);
+        if (url_len == 0 || url_len > 255) {
+            wipe(*record);
+            return false;
+        }
+        uint8_t parsed_gen = 0;
+        if (sep2 != std::string::npos) {
+            if (record->size() != sep2 + 2 ||
+                ((*record)[sep2 + 1] != '0' && (*record)[sep2 + 1] != '1')) {
+                wipe(*record);
+                return false;
+            }
+            parsed_gen = (*record)[sep2 + 1] == '1' ? 1u : 0u;
+        }
         name.assign(*record, 0, sep);
-        url.assign(*record, sep + 1, std::string::npos);
+        url.assign(*record, sep + 1, url_len);
+        identity_gen = parsed_gen;
         wipe(*record);
         return true;
+    }
+
+    bool get_server_slot(size_t slot, std::string &name, std::string &url) {
+        uint8_t gen = 0;
+        return get_server_slot(slot, name, url, gen);
     }
 
     void erase(std::string_view key) override {
@@ -581,6 +648,7 @@ enum class LocalView : uint8_t { None, ActionMenu, NewSessionConfirm, ReplyAudio
 
 struct ServerSlot {
     unsigned slot = 0;
+    uint8_t identity_gen = 0;
     std::string name;
     std::string url;
     std::string menu_label;
@@ -1028,16 +1096,21 @@ private:
             active_server_saved_ = true;
         }
         std::string active_name;
+        uint8_t active_gen = 0;
         for (size_t slot = 1; slot <= HermesStorage::kMaxServers; ++slot) {
             std::string name, url;
-            if (!storage_.get_server_slot(slot, name, url)) continue;
+            uint8_t gen = 0;
+            if (!storage_.get_server_slot(slot, name, url, gen)) continue;
             ServerSlot entry;
             entry.slot = static_cast<unsigned>(slot);
+            entry.identity_gen = gen;
             entry.name = std::move(name);
             entry.url = std::move(url);
             if (active_name.empty() && !active_server_url_.empty() &&
-                entry.url == active_server_url_)
+                entry.url == active_server_url_) {
                 active_name = entry.name;
+                active_gen = entry.identity_gen;
+            }
             servers_.push_back(std::move(entry));
         }
         refresh_server_menu_labels();
@@ -1047,7 +1120,8 @@ private:
                 if (legacy_matches)
                     (void)storage_.migrate_legacy_identity(active_server_slot_, active_server_url_);
                 char key_name[12], tok_name[12];
-                HermesStorage::server_identity_keys(active_server_slot_, key_name, tok_name);
+                HermesStorage::server_identity_keys(active_server_slot_, active_gen,
+                                                    key_name, tok_name);
                 app.set_identity_keys(key_name, tok_name);
             } else if (!legacy_matches) {
                 // Active unslotted URL differs from the gateway that owns legacy credentials:
@@ -1062,7 +1136,8 @@ private:
             }
         } else if (active_server_slot_ != 0u) {
             char key_name[12], tok_name[12];
-            HermesStorage::server_identity_keys(active_server_slot_, key_name, tok_name);
+            HermesStorage::server_identity_keys(active_server_slot_, active_gen,
+                                                key_name, tok_name);
             app.set_identity_keys(key_name, tok_name);
         } else if (previous_slot != 0u) {
             app.set_identity_keys("", "");
@@ -1100,7 +1175,7 @@ private:
         audio_.abort();
         clear_prompt_guard();
         char key_name[12], tok_name[12];
-        HermesStorage::server_identity_keys(target.slot, key_name, tok_name);
+        HermesStorage::server_identity_keys(target.slot, target.identity_gen, key_name, tok_name);
         app.set_server(target.url, target.name, key_name, tok_name);
         refresh_server_menu_labels();
         if (saved_ok) {

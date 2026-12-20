@@ -1607,6 +1607,12 @@ std::string App::console(std::string_view raw) {
       if (changed) {
         hal_.storage->erase("device_key");
         hal_.storage->erase("token");
+        auto rem_key = hal_.storage->get("device_key");
+        auto rem_tok = hal_.storage->get("token");
+        bool still_present = (rem_key && !rem_key->empty()) || (rem_tok && !rem_tok->empty());
+        if (rem_key) std::fill(rem_key->begin(), rem_key->end(), '\0');
+        if (rem_tok) std::fill(rem_tok->begin(), rem_tok->end(), '\0');
+        if (still_present) return "@error failed to clear credentials";
       }
       if (value.empty()) hal_.storage->erase(key);
       else hal_.storage->set(key, value);

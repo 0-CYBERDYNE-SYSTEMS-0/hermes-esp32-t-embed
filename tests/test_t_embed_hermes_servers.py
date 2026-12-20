@@ -39,6 +39,7 @@ constexpr int NVS_READONLY = 0, NVS_READWRITE = 1;
 constexpr int64_t kNoExpiry = 0;
 #define ESP_LOGE(...) do {} while (0)
 std::map<std::string, std::string> saved, pending;
+std::vector<std::string> nvs_ops;
 int init_error = 0, read_error = 0, write_error = 0, commit_error = 0, open_error = 0, erase_error = 0;
 void wipe(std::string& value) { std::fill(value.begin(), value.end(), 0); value.clear(); }
 int nvs_flash_init() { return init_error; }
@@ -56,15 +57,18 @@ int nvs_get_str(int, const char* key, char* value, size_t* size) {
 int nvs_set_str(int, const char* key, const char* value) {
     if (write_error) return write_error;
     // Match ESP-IDF NVS immediate write semantics (only fail on write_error).
+    nvs_ops.push_back(std::string("set:") + key);
     saved[key] = value; return ESP_OK;
 }
 int nvs_commit(int) {
     if (commit_error) return commit_error;
+    nvs_ops.push_back("commit");
     return ESP_OK;
 }
 void nvs_close(int) {}
 int nvs_erase_key(int, const char* key) {
     if (erase_error) return erase_error;
+    nvs_ops.push_back(std::string("erase:") + key);
     auto it = saved.find(key);
     if (it == saved.end()) return ESP_ERR_NVS_NOT_FOUND;
     saved.erase(it);
@@ -377,7 +381,8 @@ int main() {
     assert(saved["device_key"] != orig_key_b64);
     assert(saved.find("token") == saved.end() && saved.find("leg_srv") == saved.end());
 
-    // Regression 2: Failed credential erase during slot replacement aborts before writing new URL.
+    // Regression 2: Failed slot replacement (either erase failure or write failure) preserves
+    // the existing URL AND its pairing key/token completely intact via A/B generation cutover.
     saved.clear();
     Board b_ord;
     assert(b_ord.storage_.initialize());
@@ -389,10 +394,47 @@ int main() {
     erase_error = 0;
     assert(b_ord.storage_.get_server_slot(1, name, url));
     assert(name == "Old Host" && url == "wss://old.example/gadget");
+    assert(saved["srv1_key"] == orig_key_b64 && saved["srv1_tok"] == "old-token");
+    write_error = ESP_ERR_INVALID_STATE;
+    assert(!b_ord.storage_.set_server_slot(1, "New Host", "wss://new.example/gadget"));
+    write_error = 0;
+    assert(b_ord.storage_.get_server_slot(1, name, url));
+    assert(name == "Old Host" && url == "wss://old.example/gadget");
+    assert(saved["srv1_key"] == orig_key_b64 && saved["srv1_tok"] == "old-token");
+    // Successful replacement switches to generation 1 (srv1_key1/srv1_tok1) and cleans gen 0.
+    assert(b_ord.storage_.set_server_slot(1, "New Host", "wss://new.example/gadget"));
+    assert(saved.find("srv1_key") == saved.end() && saved.find("srv1_tok") == saved.end());
+    uint8_t slot1_gen = 0;
+    assert(b_ord.storage_.get_server_slot(1, name, url, slot1_gen));
+    assert(name == "New Host" && url == "wss://new.example/gadget" && slot1_gen == 1);
 
-    // Regression 3: Core console("set server ...") rotates identity and never reuses slot creds.
+    // Regression 2b: erase_server_slot erases and commits credentials BEFORE erasing srvN,
+    // and creating a fresh slot clears any orphaned credentials from an interrupted delete.
+    saved["srv1_key1"] = "orphan-k1";
+    saved["srv1_tok1"] = "orphan-t1";
+    nvs_ops.clear();
+    assert(b_ord.storage_.erase_server_slot(1));
+    size_t cred_erase_idx = 0, srv_erase_idx = 0;
+    for (size_t i = 0; i < nvs_ops.size(); ++i) {
+        if (nvs_ops[i] == "erase:srv1_tok1") cred_erase_idx = i;
+        if (nvs_ops[i] == "erase:srv1") srv_erase_idx = i;
+    }
+    assert(cred_erase_idx < srv_erase_idx);
+    // Simulate orphaned credentials left behind with no srv1 record:
+    saved["srv1_key"] = "orphan-k0";
+    saved["srv1_tok"] = "orphan-t0";
+    saved["srv1_key1"] = "orphan-k1";
+    saved["srv1_tok1"] = "orphan-t1";
+    assert(b_ord.storage_.set_server_slot(1, "Fresh Host", "wss://fresh.example/gadget"));
+    assert(saved.find("srv1_key") == saved.end() && saved.find("srv1_tok") == saved.end());
+    assert(saved.find("srv1_key1") == saved.end() && saved.find("srv1_tok1") == saved.end());
+
+    // Regression 3: Core console("set server ...") aborts on credential erase failure,
+    // otherwise rotates identity and never reuses slot credentials.
     saved.clear();
     saved["server"] = "wss://slot-a.example/gadget";
+    saved["device_key"] = orig_key_b64;
+    saved["token"] = "legacy-tok";
     Board b_con;
     assert(b_con.storage_.initialize());
     assert(b_con.storage_.set_server_slot(1, "Slot A", "wss://slot-a.example/gadget"));
@@ -406,6 +448,12 @@ int main() {
     b_con.load_servers(app_con, true);
     app_con.begin();
     const std::string id_a = app_con.device_id();
+    erase_error = ESP_ERR_INVALID_STATE;
+    assert(app_con.console("set server wss://blocked.example/gadget") ==
+           "@error failed to clear credentials");
+    assert(saved["server"] == "wss://slot-a.example/gadget");
+    assert(app_con.device_id() == id_a);
+    erase_error = 0;
     assert(app_con.console("set server wss://other.example/gadget") == "@ok server");
     assert(app_con.device_id() != id_a);
     assert(saved["srv1_key"] == orig_key_b64);  // Slot 1 untouched
