@@ -80,6 +80,7 @@ class App {
                   std::string_view key_slot = "device_key",
                   std::string_view token_slot = "token");
   // Set storage key names for device key and access token before begin().
+  // Empty key_slot forces an ephemeral in-RAM key with no stored token (fail-closed).
   void set_identity_keys(std::string_view key_slot, std::string_view token_slot);
   // Optional display label for the active gateway in the top title bar.
   void set_server_label(std::string_view label);
@@ -115,6 +116,8 @@ class App {
   std::function<void(json::Value& report)> on_diag;
   // Recent log lines for `diag log`, oldest first. Ports that keep none leave it unset.
   std::function<std::string()> recent_log;
+  // Optional hook invoked on `factory-reset` to erase port-managed keys (e.g. extra servers).
+  std::function<void()> on_factory_reset;
 
   // --- introspection --------------------------------------------------------
   Screen screen() const { return model_.screen; }

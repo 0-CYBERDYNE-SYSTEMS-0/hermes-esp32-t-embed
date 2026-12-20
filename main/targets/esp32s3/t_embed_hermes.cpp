@@ -171,8 +171,46 @@ public:
         }
     }
 
-    bool migrate_legacy_identity(size_t slot) {
-        if (slot < 1 || slot > kMaxServers) {
+    bool erase_legacy_identity() {
+        nvs_handle_t handle;
+        esp_err_t error = open("device_key", NVS_READWRITE, &handle);
+        if (error == ESP_OK) {
+            esp_err_t e1 = nvs_erase_key(handle, "device_key");
+            if (e1 == ESP_ERR_NVS_NOT_FOUND) e1 = ESP_OK;
+            esp_err_t e2 = nvs_erase_key(handle, "token");
+            if (e2 == ESP_ERR_NVS_NOT_FOUND) e2 = ESP_OK;
+            esp_err_t e3 = nvs_erase_key(handle, "leg_srv");
+            if (e3 == ESP_ERR_NVS_NOT_FOUND) e3 = ESP_OK;
+            error = e1 != ESP_OK ? e1 : (e2 != ESP_OK ? e2 : e3);
+            if (error == ESP_OK) error = nvs_commit(handle);
+            nvs_close(handle);
+        }
+        last_error_ = error;
+        return error == ESP_OK;
+    }
+
+    bool bind_legacy_identity(std::string_view url) {
+        if (url.empty() || url.size() > 255) return true;
+        auto legacy_key = get("device_key");
+        auto legacy_tok = get("token");
+        bool has_legacy = (legacy_key && !legacy_key->empty()) ||
+                          (legacy_tok && !legacy_tok->empty());
+        if (legacy_key) wipe(*legacy_key);
+        if (legacy_tok) wipe(*legacy_tok);
+        if (!has_legacy) return true;
+        auto bound = get("leg_srv");
+        if (bound && !bound->empty()) {
+            bool matches = *bound == url;
+            wipe(*bound);
+            return matches;
+        }
+        if (bound) wipe(*bound);
+        set("leg_srv", url);
+        return last_error_ == ESP_OK;
+    }
+
+    bool migrate_legacy_identity(size_t slot, std::string_view target_url) {
+        if (slot < 1 || slot > kMaxServers || target_url.empty()) {
             last_error_ = ESP_ERR_INVALID_ARG;
             return false;
         }
@@ -183,7 +221,17 @@ public:
             return true;
         }
         auto legacy_key = get("device_key");
-        if (!legacy_key || legacy_key->empty()) return true;
+        if (!legacy_key || legacy_key->empty()) {
+            if (legacy_key) wipe(*legacy_key);
+            return true;
+        }
+        auto bound = get("leg_srv");
+        if (!bound || *bound != target_url) {
+            wipe(*legacy_key);
+            if (bound) wipe(*bound);
+            return false;
+        }
+        wipe(*bound);
         auto legacy_tok = get("token");
         nvs_handle_t handle;
         esp_err_t error = open(key_name, NVS_READWRITE, &handle);
@@ -198,7 +246,9 @@ public:
                 if (e1 == ESP_ERR_NVS_NOT_FOUND) e1 = ESP_OK;
                 esp_err_t e2 = nvs_erase_key(handle, "token");
                 if (e2 == ESP_ERR_NVS_NOT_FOUND) e2 = ESP_OK;
-                error = e1 != ESP_OK ? e1 : e2;
+                esp_err_t e3 = nvs_erase_key(handle, "leg_srv");
+                if (e3 == ESP_ERR_NVS_NOT_FOUND) e3 = ESP_OK;
+                error = e1 != ESP_OK ? e1 : (e2 != ESP_OK ? e2 : e3);
                 if (error == ESP_OK) error = nvs_commit(handle);
             }
             nvs_close(handle);
@@ -232,20 +282,32 @@ public:
         nvs_handle_t handle;
         esp_err_t error = open(key, NVS_READWRITE, &handle);
         if (error == ESP_OK) {
-            error = nvs_set_str(handle, key, record.c_str());
-            if (error == ESP_OK && url_changed) {
+            // Erase and commit the previous gateway's credentials BEFORE writing the new URL
+            // so power loss or erase failure can never pair the new URL with old credentials.
+            if (url_changed) {
                 esp_err_t e1 = nvs_erase_key(handle, key_name);
                 if (e1 == ESP_ERR_NVS_NOT_FOUND) e1 = ESP_OK;
                 esp_err_t e2 = nvs_erase_key(handle, tok_name);
                 if (e2 == ESP_ERR_NVS_NOT_FOUND) e2 = ESP_OK;
                 error = e1 != ESP_OK ? e1 : e2;
+                if (error == ESP_OK) error = nvs_commit(handle);
             }
+            if (error == ESP_OK) error = nvs_set_str(handle, key, record.c_str());
             if (error == ESP_OK) error = nvs_commit(handle);
             nvs_close(handle);
         }
         wipe(record);
         last_error_ = error;
         return error == ESP_OK;
+    }
+
+    void erase_all_board_data() {
+        for (size_t slot = 1; slot <= kMaxServers; ++slot) (void)erase_server_slot(slot);
+        (void)erase_legacy_identity();
+        erase("wifi2_ssid");
+        erase("wifi2_pass");
+        erase("voice_reply");
+        erase("text_size");
     }
 
     bool erase_server_slot(size_t slot) {
@@ -657,6 +719,7 @@ public:
                   .set("internal_largest", static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL)))
                   .set("psram_free", static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_SPIRAM)));
         };
+        app.on_factory_reset = [this]() { storage_.erase_all_board_data(); };
         load_text_size(app);
         load_voice_reply(app);
         load_servers(app, true);
@@ -952,6 +1015,7 @@ private:
     }
 
     void load_servers(hg::App &app, bool from_storage = false) {
+        size_t previous_slot = active_server_slot_;
         for (auto &entry : servers_) wipe(entry.url);
         servers_.clear();
         if (from_storage) {
@@ -977,13 +1041,31 @@ private:
             servers_.push_back(std::move(entry));
         }
         refresh_server_menu_labels();
-        if (active_server_slot_ != 0u) {
-            if (from_storage) (void)storage_.migrate_legacy_identity(active_server_slot_);
+        if (from_storage) {
+            bool legacy_matches = storage_.bind_legacy_identity(active_server_url_);
+            if (active_server_slot_ != 0u) {
+                if (legacy_matches)
+                    (void)storage_.migrate_legacy_identity(active_server_slot_, active_server_url_);
+                char key_name[12], tok_name[12];
+                HermesStorage::server_identity_keys(active_server_slot_, key_name, tok_name);
+                app.set_identity_keys(key_name, tok_name);
+            } else if (!legacy_matches) {
+                // Active unslotted URL differs from the gateway that owns legacy credentials:
+                // erase legacy credentials before begin(), or fall back to an ephemeral key.
+                if (storage_.erase_legacy_identity()) {
+                    app.set_identity_keys("device_key", "token");
+                } else {
+                    app.set_identity_keys("", "");
+                }
+            } else {
+                app.set_identity_keys("device_key", "token");
+            }
+        } else if (active_server_slot_ != 0u) {
             char key_name[12], tok_name[12];
             HermesStorage::server_identity_keys(active_server_slot_, key_name, tok_name);
             app.set_identity_keys(key_name, tok_name);
-        } else if (from_storage) {
-            app.set_identity_keys("device_key", "token");
+        } else if (previous_slot != 0u) {
+            app.set_identity_keys("", "");
         }
         app.set_server_label(active_name);
     }
@@ -995,6 +1077,8 @@ private:
             app.online() && app.paired()) {
             app.set_server_label(target.name);
             if (!active_server_saved_) {
+                // Bind any remaining legacy credentials to their original URL before switching `server`.
+                if (!active_server_url_.empty()) (void)storage_.bind_legacy_identity(active_server_url_);
                 storage_.set("server", target.url);
                 active_server_saved_ = storage_.last_error() == ESP_OK;
                 if (!active_server_saved_) {
@@ -1007,6 +1091,8 @@ private:
             if (close_menu) local_view_ = LocalView::None;
             return true;
         }
+        // Bind any remaining legacy credentials to their original URL before switching `server`.
+        if (!active_server_url_.empty()) (void)storage_.bind_legacy_identity(active_server_url_);
         storage_.set("server", target.url);
         bool saved_ok = storage_.last_error() == ESP_OK;
         active_server_saved_ = saved_ok;
@@ -1548,9 +1634,10 @@ private:
                         return false;
                     }
                 }
+                if (!active_server_url_.empty()) (void)storage_.bind_legacy_identity(active_server_url_);
                 bool saved = storage_.set_server_slot(slot, name, url);
                 if (saved && !active_server_url_.empty() && url == active_server_url_) {
-                    (void)storage_.migrate_legacy_identity(slot);
+                    (void)storage_.migrate_legacy_identity(slot, url);
                 }
                 wipe(url);
                 if (!saved) {
@@ -1575,17 +1662,23 @@ private:
                 return false;
             }
             auto previous = storage_.get("server");
-            bool server_changed = previous && !previous->empty() && *previous != url;
+            bool server_changed = !previous || previous->empty() || *previous != url;
             if (previous) wipe(*previous);
+            auto legacy_owner = storage_.get("leg_srv");
+            bool owner_mismatch = legacy_owner && !legacy_owner->empty() && *legacy_owner != url;
+            if (legacy_owner) wipe(*legacy_owner);
+            if (server_changed || owner_mismatch) {
+                if (!storage_.erase_legacy_identity()) {
+                    wipe(url);
+                    write_usb("ERR SERVER SAVE FAILED");
+                    return false;
+                }
+            }
             storage_.set("server", url);
             wipe(url);
             if (storage_.last_error() != ESP_OK) {
                 write_usb("ERR SERVER SAVE FAILED");
                 return false;
-            }
-            if (server_changed) {
-                storage_.erase("device_key");
-                storage_.erase("token");
             }
             write_usb("OK SERVER SAVED; RESTARTING");
             return true;

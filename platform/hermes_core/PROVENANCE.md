@@ -18,7 +18,10 @@ A device-side reading text size (`App::set_text_size`, `Ui::set_text_size`, 1-3x
 detail text only; the bars, header and hero screens keep their size. Default behaviour is unchanged.
 
 Device-side live gateway switching (`App::set_server`, `App::set_identity_keys`,
-`App::set_server_label`) loads isolated per-gateway device key and access token storage keys,
-resets previous-host session/pairing state before reconnecting, and optionally shows the active
-host label in the top title bar without altering the device name sent in `hello`. Default
-behaviour is unchanged when no label or alternate identity keys are set.
+`App::set_server_label`) loads isolated per-gateway device key and access token storage keys
+(with empty storage key names forcing an ephemeral fail-closed key), resets previous-host
+session/pairing state before reconnecting, routes console `set server` and `get`/`set token`
+through the active identity slots, invokes optional `App::on_factory_reset` during
+`factory-reset`, and optionally shows the active host label in the top title bar without altering
+the device name sent in `hello`. Default behaviour is unchanged when no label or alternate
+identity keys are set.

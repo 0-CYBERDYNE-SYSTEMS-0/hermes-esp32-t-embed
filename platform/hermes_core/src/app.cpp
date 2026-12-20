@@ -96,8 +96,8 @@ void App::set_text_size(int size) {
 }
 
 void App::set_identity_keys(std::string_view key_slot, std::string_view token_slot) {
-  key_slot_ = key_slot.empty() ? "device_key" : std::string(key_slot);
-  token_slot_ = token_slot.empty() ? "token" : std::string(token_slot);
+  key_slot_ = std::string(key_slot);
+  token_slot_ = std::string(token_slot);
 }
 
 void App::set_server_label(std::string_view label) {
@@ -157,22 +157,27 @@ void App::load_identity() {
   key_.clear();
   std::fill(access_token_.begin(), access_token_.end(), '\0');
   access_token_.clear();
-  std::string stored = setting(key_slot_);
+  std::string stored = key_slot_.empty() ? std::string() : setting(key_slot_);
   if (stored.empty() || !crypto::base64_decode(stored, key_) || key_.size() != 32) {
     key_.assign(32, 0);
     hal_.system->random_bytes(key_.data(), key_.size());
-    if (hal_.storage) hal_.storage->set(key_slot_, crypto::base64_encode(key_.data(), key_.size()));
+    if (hal_.storage && !key_slot_.empty())
+      hal_.storage->set(key_slot_, crypto::base64_encode(key_.data(), key_.size()));
     log(LogLevel::Info, "generated a new device key");
   }
   std::fill(stored.begin(), stored.end(), '\0');
   device_id_ = proto::device_id_for_key(key_.data(), key_.size());
-  access_token_ = setting(token_slot_, token_slot_ == "token" ? profile_.default_access_token : std::string_view{});
+  access_token_ = token_slot_.empty()
+                      ? std::string()
+                      : setting(token_slot_, token_slot_ == "token" ? profile_.default_access_token : std::string_view{});
 }
 
 void App::load_settings(bool load_server) {
   name_ = setting("name", profile_.default_name);
   if (load_server) server_url_ = setting("server", profile_.default_server_url);
-  access_token_ = setting(token_slot_, token_slot_ == "token" ? profile_.default_access_token : std::string_view{});
+  access_token_ = token_slot_.empty()
+                      ? std::string()
+                      : setting(token_slot_, token_slot_ == "token" ? profile_.default_access_token : std::string_view{});
   talk_mode_ = setting("talk_mode", "hold") == "tap" ? TalkMode::Tap : TalkMode::Hold;
   int vol = std::atoi(setting("volume", "70").c_str());
   volume_ = static_cast<uint8_t>(std::max(0, std::min(100, vol)));
@@ -1589,18 +1594,46 @@ std::string App::console(std::string_view raw) {
     std::string key = rest.substr(0, ks);
     if (!known_setting(key)) return "@error unknown key";
     if (cmd == "get") {
-      std::string v = setting(key);
+      std::string storage_key = key == "token" ? token_slot_ : key;
+      std::string v = storage_key.empty() ? std::string() : setting(storage_key);
       json::Value out = json::Value::object();
       out.set("key", key).set("value", is_secret(key) && !v.empty() ? std::string("<set>") : v);
       return "@value " + out.dump();
     }
     std::string value = ks == std::string::npos ? std::string() : trim(std::string_view(rest).substr(ks + 1));
     if (!hal_.storage) return "@error no storage";
-    if (value.empty()) hal_.storage->erase(key);
-    else hal_.storage->set(key, value);
-    load_settings(key == "server");
-    if (key == "server" || key == "token") {
-      // Reconnect with the new endpoint or credentials.
+    if (key == "server") {
+      bool changed = value != server_url_ || key_slot_ != "device_key";
+      if (changed) {
+        hal_.storage->erase("device_key");
+        hal_.storage->erase("token");
+      }
+      if (value.empty()) hal_.storage->erase(key);
+      else hal_.storage->set(key, value);
+      if (changed) {
+        set_server(value, {}, "device_key", "token");
+      } else {
+        load_settings(true);
+        fatal_.clear();
+        if (phase_ != Phase::Boot && phase_ != Phase::NoNetwork) {
+          hal_.transport->close();
+          drop_session("reconfigured");
+        }
+        backoff_ = 0;
+        reconnect_pending_ = network_up_;
+        reconnect_at_ = now();
+      }
+      if (on_setting_changed) on_setting_changed(key);
+      update_model();
+      return "@ok " + key;
+    }
+    std::string storage_key = key == "token" ? token_slot_ : key;
+    if (storage_key.empty()) return "@error no storage";
+    if (value.empty()) hal_.storage->erase(storage_key);
+    else hal_.storage->set(storage_key, value);
+    load_settings(false);
+    if (key == "token") {
+      // Reconnect with the new credentials.
       fatal_.clear();
       if (phase_ != Phase::Boot && phase_ != Phase::NoNetwork) {
         hal_.transport->close();
@@ -1655,12 +1688,13 @@ std::string App::console(std::string_view raw) {
   }
   if (cmd == "forget-key" || cmd == "factory-reset") {
     if (!hal_.storage) return "@error no storage";
-    hal_.storage->erase(key_slot_);
+    if (!key_slot_.empty()) hal_.storage->erase(key_slot_);
     if (cmd == "factory-reset") {
       if (key_slot_ != "device_key") hal_.storage->erase("device_key");
-      if (token_slot_ != "token") hal_.storage->erase(token_slot_);
+      if (!token_slot_.empty() && token_slot_ != "token") hal_.storage->erase(token_slot_);
       for (const char* k : kSettingKeys) hal_.storage->erase(k);
       for (const auto& k : profile_.extra_settings) hal_.storage->erase(k);
+      if (on_factory_reset) on_factory_reset();
     }
     return "@ok " + cmd + " (restart the device to apply)";
   }

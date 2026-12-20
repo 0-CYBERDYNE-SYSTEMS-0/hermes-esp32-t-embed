@@ -39,7 +39,7 @@ constexpr int NVS_READONLY = 0, NVS_READWRITE = 1;
 constexpr int64_t kNoExpiry = 0;
 #define ESP_LOGE(...) do {} while (0)
 std::map<std::string, std::string> saved, pending;
-int init_error = 0, read_error = 0, write_error = 0, commit_error = 0, open_error = 0;
+int init_error = 0, read_error = 0, write_error = 0, commit_error = 0, open_error = 0, erase_error = 0;
 void wipe(std::string& value) { std::fill(value.begin(), value.end(), 0); value.clear(); }
 int nvs_flash_init() { return init_error; }
 int nvs_open(const char* name, int, int* handle) {
@@ -64,6 +64,7 @@ int nvs_commit(int) {
 }
 void nvs_close(int) {}
 int nvs_erase_key(int, const char* key) {
+    if (erase_error) return erase_error;
     auto it = saved.find(key);
     if (it == saved.end()) return ESP_ERR_NVS_NOT_FOUND;
     saved.erase(it);
@@ -342,6 +343,87 @@ int main() {
     assert(app.model().title == "TEXT | T-Embed");
     b.render_local_view(app);
     assert(drawn_items.size() == 2 && drawn_items[0] == "USE USB: SERVER 1-8" && drawn_items[1] == "BACK");
+
+    // Regression 1: Legacy A -> slot B -> select B -> delete slot B -> reboot must NOT give A's
+    // legacy device_key/token to B.
+    saved.clear();
+    saved["server"] = "wss://legacy-a.example/gadget";
+    saved["device_key"] = orig_key_b64;
+    saved["token"] = "legacy-a-token";
+    Board b_leg;
+    assert(b_leg.storage_.initialize());
+    TrackingTransport t_leg;
+    hg::Hal h_leg = t_leg.hal();
+    h_leg.storage = &b_leg.storage_;
+    hg::App app_leg(h_leg, profile);
+    b_leg.load_servers(app_leg, true);
+    app_leg.begin();
+    assert(saved["leg_srv"] == "wss://legacy-a.example/gadget");
+    assert(b_leg.storage_.set_server_slot(1, "Host B", "wss://host-b.example/gadget"));
+    b_leg.load_servers(app_leg);
+    assert(b_leg.select_server_slot(app_leg, 0, true));
+    assert(saved["server"] == "wss://host-b.example/gadget");
+    assert(saved["device_key"] == orig_key_b64 && saved["leg_srv"] == "wss://legacy-a.example/gadget");
+    assert(b_leg.storage_.erase_server_slot(1));
+    // Simulated reboot while `server` is still B and slot 1 was deleted:
+    Board b_reboot;
+    assert(b_reboot.storage_.initialize());
+    TrackingTransport t_reboot;
+    hg::Hal h_reboot = t_reboot.hal();
+    h_reboot.storage = &b_reboot.storage_;
+    hg::App app_reboot(h_reboot, profile);
+    b_reboot.load_servers(app_reboot, true);
+    app_reboot.begin();
+    assert(saved["device_key"] != orig_key_b64);
+    assert(saved.find("token") == saved.end() && saved.find("leg_srv") == saved.end());
+
+    // Regression 2: Failed credential erase during slot replacement aborts before writing new URL.
+    saved.clear();
+    Board b_ord;
+    assert(b_ord.storage_.initialize());
+    assert(b_ord.storage_.set_server_slot(1, "Old Host", "wss://old.example/gadget"));
+    saved["srv1_key"] = orig_key_b64;
+    saved["srv1_tok"] = "old-token";
+    erase_error = ESP_ERR_INVALID_STATE;
+    assert(!b_ord.storage_.set_server_slot(1, "New Host", "wss://new.example/gadget"));
+    erase_error = 0;
+    assert(b_ord.storage_.get_server_slot(1, name, url));
+    assert(name == "Old Host" && url == "wss://old.example/gadget");
+
+    // Regression 3: Core console("set server ...") rotates identity and never reuses slot creds.
+    saved.clear();
+    saved["server"] = "wss://slot-a.example/gadget";
+    Board b_con;
+    assert(b_con.storage_.initialize());
+    assert(b_con.storage_.set_server_slot(1, "Slot A", "wss://slot-a.example/gadget"));
+    saved["srv1_key"] = orig_key_b64;
+    saved["srv1_tok"] = "slot-a-token";
+    TrackingTransport t_con;
+    hg::Hal h_con = t_con.hal();
+    h_con.storage = &b_con.storage_;
+    hg::App app_con(h_con, profile);
+    app_con.on_factory_reset = [&]() { b_con.storage_.erase_all_board_data(); };
+    b_con.load_servers(app_con, true);
+    app_con.begin();
+    const std::string id_a = app_con.device_id();
+    assert(app_con.console("set server wss://other.example/gadget") == "@ok server");
+    assert(app_con.device_id() != id_a);
+    assert(saved["srv1_key"] == orig_key_b64);  // Slot 1 untouched
+    app_con.on_network(true);
+    t_con.clock += 1000;
+    app_con.tick();
+    app_con.on_transport_open();
+    assert(t_con.sent.back()["token"].as_string().empty());
+
+    // Regression 4: Factory reset removes all numbered server slots, keys, tokens, and extra prefs.
+    assert(b_con.storage_.set_server_slot(2, "Slot B", "wss://slot-b.example/gadget"));
+    saved["srv2_key"] = "key-b";
+    saved["srv2_tok"] = "tok-b";
+    saved["wifi2_ssid"] = "hotspot";
+    assert(app_con.console("factory-reset").rfind("@ok factory-reset", 0) == 0);
+    assert(saved.find("srv1") == saved.end() && saved.find("srv1_key") == saved.end());
+    assert(saved.find("srv2") == saved.end() && saved.find("srv2_key") == saved.end());
+    assert(saved.find("srv2_tok") == saved.end() && saved.find("wifi2_ssid") == saved.end());
 }
 '''
         with tempfile.TemporaryDirectory() as tmp:
