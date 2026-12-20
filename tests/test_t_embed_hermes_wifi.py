@@ -49,6 +49,7 @@ struct Storage {
     virtual std::optional<std::string> get(std::string_view) = 0;
     virtual void set(std::string_view, std::string_view) = 0;
     virtual void erase(std::string_view) = 0;
+    virtual bool read_failed() const { return false; }
 };
 }
 std::map<std::string, std::string> saved;

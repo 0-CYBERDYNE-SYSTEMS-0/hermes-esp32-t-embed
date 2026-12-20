@@ -30,7 +30,7 @@ using esp_err_t = int;
 using nvs_handle_t = int;
 using nvs_open_mode_t = int;
 constexpr int ESP_OK = 0, ESP_ERR_INVALID_STATE = 1, ESP_ERR_NVS_NOT_FOUND = 2;
-constexpr int ESP_ERR_INVALID_SIZE = 3, ESP_ERR_NVS_INVALID_NAME = 4;
+constexpr int ESP_ERR_INVALID_SIZE = 3, ESP_ERR_NVS_INVALID_NAME = 4, ESP_ERR_INVALID_ARG = 5;
 constexpr int NVS_READONLY = 0, NVS_READWRITE = 1;
 constexpr int64_t kNoExpiry = 0;
 #define ESP_LOGE(...) do {} while (0)
@@ -69,7 +69,7 @@ void t_embed_ui_flush_framebuffer(const uint16_t*, unsigned, unsigned) {}
 void t_embed_ui_render_prompt_overlay(const char*, const char*, unsigned, bool, unsigned, unsigned) {}
 void t_embed_ui_render_menu_overlay(const char* title, const char* const* items,
                                     unsigned count, unsigned selection, const char* hint) {
-    assert(count <= 6 && selection < count);
+    assert(count > 0 && selection < count);
     drawn_title = title; drawn_hint = hint; drawn_selection = selection;
     drawn_items.assign(items, items + count);
 }
@@ -93,6 +93,12 @@ public:
     std::unique_ptr<FakeWifi> wifi_ = std::make_unique<FakeWifi>();
     LocalView local_view_ = LocalView::None;
     const char* reply_audio_notice_ = nullptr;
+    const char* server_notice_ = nullptr;
+    std::vector<ServerSlot> servers_;
+    std::vector<const char*> server_menu_ptrs_;
+    std::string active_server_url_;
+    unsigned active_server_slot_ = 0;
+    bool active_server_saved_ = true;
     PromptGuard prompt_;
     std::string view_prompt_id_;
     unsigned selection_ = 0, volume_draft_ = 70, prompt_scroll_ = 0, prompt_selection_ = 0;
@@ -116,8 +122,8 @@ int main() {
     click.short_click = true;
     click.press_context = T_EMBED_INPUT_HERMES_MENU;
     b.open_action_menu(r.app);
-    assert(b.selection_ == 5);
-    b.selection_ = 2;
+    assert(b.selection_ == 6);
+    b.selection_ = 3;
     b.handle_menu_input(r.app, click);
     assert(b.local_view_ == LocalView::ReplyAudio && b.selection_ == 0);
     assert(b.input_context(r.app) == T_EMBED_INPUT_HERMES_MENU);
@@ -145,15 +151,15 @@ int main() {
     assert(!r.app.voice_replies_enabled());
     assert(b.local_view_ == LocalView::ReplyAudio && b.selection_ == 3);
     b.handle_menu_input(r.app, click);
-    assert(b.local_view_ == LocalView::ActionMenu && b.selection_ == 5);
+    assert(b.local_view_ == LocalView::ActionMenu && b.selection_ == 6);
 
     // Connection transitions reset the selection to Back in either menu.
     b.selection_ = 0;
     r.app.on_network(false);
     b.synchronize_view(r.app);
-    assert(b.selection_ == 3);
+    assert(b.selection_ == 4);
     b.render_local_view(r.app);
-    assert(drawn_items.size() == 4 && drawn_items[drawn_selection] == "BACK");
+    assert(drawn_items.size() == 5 && drawn_items[drawn_selection] == "BACK");
     b.selection_ = 2;
     b.handle_menu_input(r.app, click);
     assert(b.local_view_ == LocalView::ReplyAudio);
@@ -166,7 +172,7 @@ int main() {
     r.app.on_transport_open();
     r.server(R"({"type":"welcome","paired":true})");
     b.synchronize_view(r.app);
-    assert(b.selection_ == 5);
+    assert(b.selection_ == 6);
 
     // A failed save keeps the requested runtime mode and explicitly says so.
     b.local_view_ = LocalView::ReplyAudio;

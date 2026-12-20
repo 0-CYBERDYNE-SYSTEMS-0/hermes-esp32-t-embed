@@ -4,10 +4,12 @@ This guide is for the standard T-Embed ESP32-S3R8 running the three-app launcher
 
 ## Set up the Hermes Gadget gateway
 
-Install and configure [Hermes Agent](https://github.com/NousResearch/hermes-agent) on the gateway computer first, including a working model provider and speech configuration. Then install the community Gadget platform plugin at its tested revision, enable it, restart the gateway, and ask it for the device URL:
+Install and configure [Hermes Agent](https://github.com/NousResearch/hermes-agent) on each gateway computer first, including a working model provider and speech configuration. Then install the community Gadget platform plugin (from the curated plugin catalog or at the pinned revision below), enable it, restart the gateway, and ask it for the device URL:
 
 ```sh
-hermes plugins install https://github.com/Adolanium/hermes-gadget-sdk.git#plugin --ref c3df35f82746d1f711ee1ee885d46552210dac2a --enable
+hermes plugins install gadget --enable
+# Or pinned to an explicit revision:
+# hermes plugins install https://github.com/Adolanium/hermes-gadget-sdk.git#plugin --ref c3df35f82746d1f711ee1ee885d46552210dac2a --enable
 hermes config set platforms.gadget.enabled true
 hermes gateway restart
 hermes gadget info
@@ -65,6 +67,27 @@ Tailscale and set the board's server to `wss://<that-hostname>/gadget` (default 
 port 443). Keep the gateway computer awake. This changes the gateway's exposure to
 the public internet; confirm that is intended before running the Funnel command.
 
+When connecting the T-Embed to multiple Hermes instances across a tailnet, Tailscale
+Funnel toggles public exposure **per HTTPS port** (ports `443`, `8443`, and `10000`). If
+a host already serves private tailnet-only services on port `443`, keep `443` private and
+expose Hermes Gadget on a dedicated free Funnel port instead:
+
+```sh
+tailscale funnel --bg --https=8443 http://127.0.0.1:8765
+# or --https=10000 if 8443 is already in use by tailnet-only Serve routes
+```
+
+Save each host's resulting `wss://<machine>.<tailnet>.ts.net:<port>/gadget` URL in a
+numbered `SERVER <1-8>` slot with a short human-readable label. Because the Funnel URL
+resolves over public DNS with TLS, every saved host works across both Home Wi-Fi (`WIFI`)
+and Phone Hotspot fallback (`WIFI2`), independent of LAN DHCP addresses or host firewalls.
+The active slot's label appears in the Hermes top title bar and **Hermes Agent** menu so
+you can always tell which machine you are talking to. Each numbered slot stores its own
+isolated device key and optional access token (`srv1_key`..`srv8_key`), so compromising or
+enrolling a new gateway cannot expose credentials for any other gateway; approve
+`hermes gadget pair` once per host. Saving your existing single-server URL into a slot
+migrates its original pairing key into that slot automatically.
+
 After the board restarts, select Hermes again and set the URL reported by `hermes gadget info`:
 
 ```text
@@ -73,7 +96,19 @@ SERVER "ws://YOUR_GATEWAY_LAN_ADDRESS:8765/gadget"
 
 Replace the example with the exact URL printed by `hermes gadget info`; use its `wss://` scheme if TLS is configured. The firmware accepts lowercase `ws://` or `wss://` URLs with a nonempty host. It does not discover a gateway or choose a host, port, or WebSocket path for you.
 
-Each successful `WIFI`, `WIFI2`, or `SERVER` command is saved to NVS and replies `OK ... SAVED; RESTARTING`. The board restarts to the launcher, briefly reconnecting USB; select Hermes again. Wi-Fi credentials and Hermes pairing data are retained in the `hgadget` namespace. If NVS is unavailable, setup reports an error and does not erase it automatically.
+To switch between multiple Hermes gateways from the device menu, save up to eight named gateways in NVS slots `1` through `8`:
+
+```text
+SERVER 1 "Desk Mac" "wss://desk.example.ts.net/gadget"
+SERVER 2 "Lab Server" "wss://lab.example.ts.net:8443/gadget"
+SERVERS
+SERVERUSE 2
+SERVERDEL 2
+```
+
+Saving or deleting a numbered slot updates NVS immediately without restarting. `SERVERUSE <1-8>` (or selecting an entry in the **Hermes Agent** menu) persists that gateway as the active server, loads that slot's isolated device key and token, clears the previous host's reply/pairing state, updates the top title bar with the slot name, and reconnects live without rebooting. Once paired with each gateway, switching reconnects straight to Ready; overwriting a slot with a different URL or deleting it erases that slot's key and token. `SERVERS` lists slot numbers and labels only; it never prints URLs.
+
+Each successful `WIFI`, `WIFI2`, or single-URL `SERVER` command is saved to NVS and replies `OK ... SAVED; RESTARTING`. The board restarts to the launcher, briefly reconnecting USB; select Hermes again. Wi-Fi credentials and Hermes pairing data are retained in the `hgadget` namespace. If NVS is unavailable, setup reports an error and does not erase it automatically.
 
 When the device displays a pairing code, approve it from the Hermes host:
 
@@ -90,6 +125,8 @@ On the tested host, Hermes used local `faster-whisper` with the `base` model on 
 - `WIFI "ssid" "password"`: SSID is required and may be up to 32 bytes; password may be empty and may be up to 63 bytes.
 - `WIFI2 "ssid" "password"`: saves the fallback network with the same limits, preserving the primary credentials.
 - `SERVER "url"`: URL may be up to 255 bytes and must start with `ws://` or `wss://` followed by a host.
+- `SERVER <1-8> "name" "url"`: saves a named gateway slot without restarting. Name is 1 to 24 printable ASCII bytes (no quotes, backslashes, or commas); URL follows the same rules as `SERVER`.
+- `SERVERUSE <1-8>` / `SERVERDEL <1-8>` / `SERVERS`: select a saved gateway live, delete a slot, or list configured slot numbers and names (never URLs).
 - Wi-Fi quoted values may contain a literal quote as `\"` and a literal backslash as `\\`. These are the only supported escapes. `SERVER` URLs additionally reject decoded quotes and backslashes. Other control characters are rejected. The complete input line is limited to 511 bytes.
 - Values are entered directly into the serial terminal, not through a shell. Do not include real credentials in shell history, screenshots, logs, or shared examples.
 
@@ -108,7 +145,7 @@ STATUS
 DIAG
 ```
 
-`STATUS` reports whether primary Wi-Fi, fallback Wi-Fi, and a server URL are configured, the active Wi-Fi profile (`PRIMARY` or `FALLBACK`), selection mode (`AUTO` or `MANUAL`), Wi-Fi up/down, the Hermes screen state, pairing state, mic/speaker readiness, and NVS readiness. `DIAG` reports free/largest internal memory, free PSRAM, and NVS, Wi-Fi, mic, and speaker error names. Neither command prints the SSID, password, server URL, or pairing key. `HELP` lists all supported commands; there is no command for reading stored credentials.
+`STATUS` reports whether primary Wi-Fi, fallback Wi-Fi, and a server URL are configured, the active Wi-Fi profile (`PRIMARY` or `FALLBACK`), selection mode (`AUTO` or `MANUAL`), the configured server slot count (`SERVERS`) and active slot number (`ACTIVE_SERVER`), Wi-Fi up/down, the Hermes screen state, pairing state, mic/speaker readiness, and NVS readiness. `DIAG` reports free/largest internal memory, free PSRAM, and NVS, Wi-Fi, mic, and speaker error names. Neither command prints the SSID, password, server URL, or pairing key. `SERVERS` lists configured slot numbers and labels only, never URLs. `HELP` lists all supported commands; there is no command for reading stored credentials.
 
 ## Speaker wiring
 
@@ -120,11 +157,12 @@ The Hermes speaker output is I2S for a MAX98357A amplifier: T-Embed GPIO7 is BCL
 - In Hermes Ready or while viewing a reply, hold the knob for about 300 ms to start push-to-talk. Wait for **Listening**, speak, then release to send.
 - While Thinking or Speaking, a hold cancels the active turn and begins a new recording. A short click opens the action menu.
 - While Listening, turn the knob to cancel/discard the recording; the release is consumed and does not send it.
-- In the action menu, rotate to select and click to activate. When Hermes is online and paired, it offers Cancel Turn, New Conversation, Reply Settings, Wi-Fi Network, Home, and Back. Back is the default selection. New Conversation requires a second confirmation, defaulting to No; Home is an explicit selection.
+- In the action menu, rotate to select and click to activate. When Hermes is online and paired, it offers Cancel Turn, New Conversation, Hermes Agent, Reply Settings, Wi-Fi Network, Home, and Back (scrolling automatically when more than six items are shown). Back is the default selection. New Conversation requires a second confirmation, defaulting to No; Home is an explicit selection.
+- Open **Hermes Agent** to switch between saved gateways (up to eight slots). The active gateway is marked `- ACTIVE` and shown in the top bar while connected; Back is the default selection. Switching reconnects live without rebooting.
 - Open **Reply Settings** (formerly Reply Audio), then click **Voice replies: On/Off** to toggle spoken output. Off stops current playback while the answer continues as text. Microphone input still works. **TEXT** appears in the title bar, and the preference survives restart. Volume is a separate entry inside Reply Settings; changing it does not turn voice replies on. On allows subsequent audio streams, including a later segment of an answer already in progress; discarded audio is not replayed.
 - Replies wrap to the landscape screen width. Turn counterclockwise to read earlier lines and clockwise for later lines. Incoming text preserves a manually selected position, and completed replies stay visible. This scrolls the current reply only; starting another recording or New Conversation clears it. There is no horizontal scrolling or saved reply history.
 - For an approval prompt, rotate to read/scroll the prompt, then click to open the answer view. It defaults to Deny. Rotate to choose, then make a fresh click after the 600 ms arming window to send the correlated answer. A held press cannot approve a prompt, and approval never uses voice capture.
-- While offline or pairing, recording is disabled. The menu offers Home, Wi-Fi Network, Reply Settings, and Back, so you can select silence before connecting.
+- While offline or pairing, recording is disabled. The menu offers Hermes Agent, Wi-Fi Network, Reply Settings, Home, and Back, so you can switch agents or select silence before connecting.
 
 **Text size** in Reply Settings cycles Normal, Large, and X-Large on each click and stays in the menu so you can keep cycling. It scales reply, card, and status text only (52 columns by 13 rows at Normal, 26 by 6 at Large, 17 by 4 at X-Large); the title bar, header, and mascot screens keep their size. The choice is saved in NVS (`text_size`) and applies at boot. The column and row counts reported to the gateway reflect the size at connect time. A failed save shows **SETTING NOT SAVED**.
 

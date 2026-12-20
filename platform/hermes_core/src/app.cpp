@@ -95,6 +95,52 @@ void App::set_text_size(int size) {
   update_model();
 }
 
+void App::set_identity_keys(std::string_view key_slot, std::string_view token_slot) {
+  key_slot_ = std::string(key_slot);
+  token_slot_ = key_slot_.empty() ? std::string() : std::string(token_slot);
+}
+
+void App::set_server_label(std::string_view label) {
+  server_label_ = std::string(label);
+  update_model();
+}
+
+void App::set_server(std::string_view url, std::string_view label,
+                     std::string_view key_slot, std::string_view token_slot) {
+  set_identity_keys(key_slot, token_slot);
+  server_url_ = std::string(url);
+  server_label_ = std::string(label);
+  fatal_.clear();
+  paired_ = false;
+  pairing_code_.clear();
+  pairing_command_.clear();
+  reply_.clear();
+  user_echo_.clear();
+  status_.clear();
+  active_turn_.clear();
+  turn_done_ = false;
+  reply_final_ = false;
+  reply_until_ = 0;
+  scroll_ = -1;
+  notice_.clear();
+  notice_until_ = 0;
+  hint_flash_.clear();
+  hint_flash_until_ = 0;
+  attempts_ = 0;
+  if (phase_ != Phase::Boot && phase_ != Phase::NoNetwork) {
+    hal_.transport->close();
+    drop_session("switched server");
+  }
+  load_identity();
+  last_close_.clear();
+  backoff_ = 0;
+  if (phase_ != Phase::Boot) {
+    reconnect_pending_ = network_up_;
+    reconnect_at_ = now();
+  }
+  update_model();
+}
+
 void App::log(LogLevel level, std::string_view msg) {
   if (hal_.system) hal_.system->log(level, msg);
 }
@@ -106,10 +152,88 @@ std::string App::setting(std::string_view key, std::string_view fallback) const 
   return std::string(fallback);
 }
 
-void App::load_settings() {
+bool App::persist_identity() {
+  if (identity_ephemeral_ || key_slot_.empty() || !hal_.storage || key_.size() != 32) return false;
+  if (identity_saved_) return true;
+  std::string encoded = crypto::base64_encode(key_.data(), key_.size());
+  hal_.storage->set(key_slot_, encoded);
+  auto check = hal_.storage->get(key_slot_);
+  bool ok = !hal_.storage->read_failed() && check && *check == encoded;
+  std::fill(encoded.begin(), encoded.end(), '\0');
+  if (check) std::fill(check->begin(), check->end(), '\0');
+  identity_saved_ = ok;
+  return ok;
+}
+
+void App::load_identity() {
+  std::fill(key_.begin(), key_.end(), 0);
+  key_.clear();
+  std::fill(access_token_.begin(), access_token_.end(), '\0');
+  access_token_.clear();
+  identity_ephemeral_ = key_slot_.empty();
+  identity_saved_ = false;
+  std::string stored;
+  bool key_read_failed = false;
+  if (!key_slot_.empty() && hal_.storage) {
+    if (auto v = hal_.storage->get(key_slot_)) stored = std::move(*v);
+    else key_read_failed = hal_.storage->read_failed();
+  }
+  if (key_read_failed) {
+    // Preserve stored pairing key on transient read error; fail closed with an ephemeral key
+    // and no access token instead of overwriting storage.
+    identity_ephemeral_ = true;
+    key_.assign(32, 0);
+    hal_.system->random_bytes(key_.data(), key_.size());
+    device_id_ = proto::device_id_for_key(key_.data(), key_.size());
+    log(LogLevel::Warn, "storage read failed; using ephemeral device key");
+    return;
+  }
+  if (stored.empty() || !crypto::base64_decode(stored, key_) || key_.size() != 32) {
+    key_.assign(32, 0);
+    hal_.system->random_bytes(key_.data(), key_.size());
+    if (hal_.storage && !key_slot_.empty()) (void)persist_identity();
+    log(LogLevel::Info, "generated a new device key");
+  } else {
+    identity_saved_ = true;
+  }
+  std::fill(stored.begin(), stored.end(), '\0');
+  device_id_ = proto::device_id_for_key(key_.data(), key_.size());
+  bool allow_default_token = token_slot_ == "token" &&
+                             !profile_.default_server_url.empty() &&
+                             server_url_ == profile_.default_server_url;
+  access_token_ = (identity_ephemeral_ || token_slot_.empty())
+                      ? std::string()
+                      : setting(token_slot_,
+                                allow_default_token ? profile_.default_access_token : std::string_view{});
+}
+
+void App::load_settings(bool load_server) {
   name_ = setting("name", profile_.default_name);
-  server_url_ = setting("server", profile_.default_server_url);
-  access_token_ = setting("token", profile_.default_access_token);
+  if (load_server) {
+    if (hal_.storage) {
+      if (auto v = hal_.storage->get("server")) {
+        server_url_ = std::move(*v);
+      } else if (hal_.storage->read_failed()) {
+        // Fail closed on transient `server` read failure instead of falling back to
+        // profile_.default_server_url while retaining another gateway's identity slots.
+        server_url_.clear();
+        key_slot_.clear();
+        token_slot_.clear();
+        identity_ephemeral_ = true;
+      } else {
+        server_url_ = profile_.default_server_url;
+      }
+    } else {
+      server_url_ = profile_.default_server_url;
+    }
+  }
+  bool allow_default_token = token_slot_ == "token" &&
+                             !profile_.default_server_url.empty() &&
+                             server_url_ == profile_.default_server_url;
+  access_token_ = (identity_ephemeral_ || token_slot_.empty())
+                      ? std::string()
+                      : setting(token_slot_,
+                                allow_default_token ? profile_.default_access_token : std::string_view{});
   talk_mode_ = setting("talk_mode", "hold") == "tap" ? TalkMode::Tap : TalkMode::Hold;
   int vol = std::atoi(setting("volume", "70").c_str());
   volume_ = static_cast<uint8_t>(std::max(0, std::min(100, vol)));
@@ -127,16 +251,9 @@ void App::add_action(Action action) {
 }
 
 void App::begin() {
-  // Device key: generated once, persisted, never leaves the device after enrollment.
-  std::string stored = setting("device_key");
-  if (stored.empty() || !crypto::base64_decode(stored, key_) || key_.size() != 32) {
-    key_.assign(32, 0);
-    hal_.system->random_bytes(key_.data(), key_.size());
-    if (hal_.storage) hal_.storage->set("device_key", crypto::base64_encode(key_.data(), key_.size()));
-    log(LogLevel::Info, "generated a new device key");
-  }
-  device_id_ = proto::device_id_for_key(key_.data(), key_.size());
   load_settings();
+  // Device key: generated once per identity slot, persisted, never crosses gateways.
+  load_identity();
 
   if (hal_.speaker) {
     Action vol;
@@ -1279,7 +1396,8 @@ void App::tick() {
 
 void App::update_model() {
   UiModel& m = model_;
-  m.title = voice_replies_enabled_ ? name_ : "TEXT | " + name_;
+  const std::string& title_name = server_label_.empty() ? name_ : server_label_;
+  m.title = voice_replies_enabled_ ? title_name : "TEXT | " + title_name;
   m.code.clear();
   m.detail.clear();
   m.body.clear();
@@ -1532,18 +1650,72 @@ std::string App::console(std::string_view raw) {
     std::string key = rest.substr(0, ks);
     if (!known_setting(key)) return "@error unknown key";
     if (cmd == "get") {
-      std::string v = setting(key);
+      std::string storage_key = key == "token" ? token_slot_ : key;
+      std::string v = storage_key.empty() ? std::string() : setting(storage_key);
       json::Value out = json::Value::object();
       out.set("key", key).set("value", is_secret(key) && !v.empty() ? std::string("<set>") : v);
       return "@value " + out.dump();
     }
     std::string value = ks == std::string::npos ? std::string() : trim(std::string_view(rest).substr(ks + 1));
     if (!hal_.storage) return "@error no storage";
-    if (value.empty()) hal_.storage->erase(key);
-    else hal_.storage->set(key, value);
-    load_settings();
-    if (key == "server" || key == "token") {
-      // Reconnect with the new endpoint or credentials.
+    if (key == "server") {
+      const std::string effective = value.empty() ? profile_.default_server_url : value;
+      bool changed = effective != server_url_ || key_slot_ != "device_key";
+      if (changed) {
+        hal_.storage->erase("device_key");
+        hal_.storage->erase("token");
+        auto rem_key = hal_.storage->get("device_key");
+        bool key_err = !rem_key && hal_.storage->read_failed();
+        auto rem_tok = hal_.storage->get("token");
+        bool tok_err = !rem_tok && hal_.storage->read_failed();
+        bool still_present = key_err || tok_err ||
+                             (rem_key && !rem_key->empty()) ||
+                             (rem_tok && !rem_tok->empty());
+        if (rem_key) std::fill(rem_key->begin(), rem_key->end(), '\0');
+        if (rem_tok) std::fill(rem_tok->begin(), rem_tok->end(), '\0');
+        if (still_present) return "@error failed to clear credentials";
+        hal_.storage->erase("leg_srv");
+        auto rem_leg = hal_.storage->get("leg_srv");
+        bool leg_left = (!rem_leg && hal_.storage->read_failed()) || (rem_leg && !rem_leg->empty());
+        if (rem_leg) std::fill(rem_leg->begin(), rem_leg->end(), '\0');
+        if (leg_left) return "@error failed to clear credentials";
+      }
+      if (value.empty()) hal_.storage->erase(key);
+      else hal_.storage->set(key, value);
+      auto saved_srv = hal_.storage->get(key);
+      bool save_ok = !hal_.storage->read_failed() &&
+                     (value.empty() ? (!saved_srv || saved_srv->empty())
+                                    : (saved_srv && *saved_srv == value));
+      if (!save_ok) {
+        // Storage persistence is indeterminate (write may have committed while readback failed):
+        // disable legacy credential writes and disconnect until a server save succeeds.
+        set_server({}, {}, "", "");
+        return "@error failed to save server";
+      }
+      if (changed) {
+        set_server(effective, {}, "device_key", "token");
+      } else {
+        load_settings(true);
+        fatal_.clear();
+        if (phase_ != Phase::Boot && phase_ != Phase::NoNetwork) {
+          hal_.transport->close();
+          drop_session("reconfigured");
+        }
+        backoff_ = 0;
+        reconnect_pending_ = network_up_;
+        reconnect_at_ = now();
+      }
+      if (on_setting_changed) on_setting_changed(key);
+      update_model();
+      return "@ok " + key;
+    }
+    std::string storage_key = key == "token" ? (identity_ephemeral_ ? std::string() : token_slot_) : key;
+    if (storage_key.empty()) return "@error no storage";
+    if (value.empty()) hal_.storage->erase(storage_key);
+    else hal_.storage->set(storage_key, value);
+    load_settings(false);
+    if (key == "token") {
+      // Reconnect with the new credentials.
       fatal_.clear();
       if (phase_ != Phase::Boot && phase_ != Phase::NoNetwork) {
         hal_.transport->close();
@@ -1598,10 +1770,31 @@ std::string App::console(std::string_view raw) {
   }
   if (cmd == "forget-key" || cmd == "factory-reset") {
     if (!hal_.storage) return "@error no storage";
-    hal_.storage->erase("device_key");
+    auto verify_gone = [this](std::string_view k) -> bool {
+      if (k.empty()) return true;
+      auto v = hal_.storage->get(k);
+      bool ok = !hal_.storage->read_failed() && (!v || v->empty());
+      if (v) std::fill(v->begin(), v->end(), '\0');
+      return ok;
+    };
+    if (!key_slot_.empty()) hal_.storage->erase(key_slot_);
+    bool ok = verify_gone(key_slot_);
     if (cmd == "factory-reset") {
-      for (const char* k : kSettingKeys) hal_.storage->erase(k);
-      for (const auto& k : profile_.extra_settings) hal_.storage->erase(k);
+      if (key_slot_ != "device_key") hal_.storage->erase("device_key");
+      if (!token_slot_.empty() && token_slot_ != "token") hal_.storage->erase(token_slot_);
+      for (const char* k : kSettingKeys) {
+        hal_.storage->erase(k);
+        ok = ok && verify_gone(k);
+      }
+      for (const auto& k : profile_.extra_settings) {
+        hal_.storage->erase(k);
+        ok = ok && verify_gone(k);
+      }
+      bool board_ok = !on_factory_reset || on_factory_reset();
+      ok = ok && board_ok && verify_gone("device_key") && verify_gone(token_slot_);
+      if (!ok) return "@error factory-reset incomplete";
+    } else if (!ok) {
+      return "@error forget-key failed";
     }
     return "@ok " + cmd + " (restart the device to apply)";
   }

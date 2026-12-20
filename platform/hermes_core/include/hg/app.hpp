@@ -74,6 +74,21 @@ class App {
   // Local reading-text size, 1 (normal) to 3 (extra large). May be set before begin().
   void set_text_size(int size);
   int text_size() const { return text_size_; }
+  // Switch active gateway URL live with isolated per-gateway identity keys,
+  // resetting previous-host session state. Unspecified (empty) slots fail closed
+  // to an ephemeral key and no token.
+  void set_server(std::string_view url, std::string_view label = {},
+                  std::string_view key_slot = {},
+                  std::string_view token_slot = {});
+  // Set storage key names for device key and access token before begin().
+  // Empty key_slot forces an ephemeral in-RAM key with no stored token (fail-closed).
+  void set_identity_keys(std::string_view key_slot, std::string_view token_slot);
+  // Ensure the active non-ephemeral device key is persisted in storage (retries if a prior write failed).
+  bool persist_identity();
+  bool identity_ephemeral() const { return identity_ephemeral_; }
+  // Optional display label for the active gateway in the top title bar.
+  void set_server_label(std::string_view label);
+  const std::string& server_label() const { return server_label_; }
 
   // --- events from the port -------------------------------------------------
   void on_network(bool up, std::string_view detail = {});
@@ -105,6 +120,8 @@ class App {
   std::function<void(json::Value& report)> on_diag;
   // Recent log lines for `diag log`, oldest first. Ports that keep none leave it unset.
   std::function<std::string()> recent_log;
+  // Optional hook invoked on `factory-reset` to erase port-managed keys (returns true if all cleared).
+  std::function<bool()> on_factory_reset;
 
   // --- introspection --------------------------------------------------------
   Screen screen() const { return model_.screen; }
@@ -161,7 +178,8 @@ class App {
   void ota_reset();
   bool ota_busy() const;
 
-  void load_settings();
+  void load_identity();
+  void load_settings(bool load_server = true);
   json::Value status_value() const;
   std::string diag_report();
   std::string setting(std::string_view key, std::string_view fallback = {}) const;
@@ -204,9 +222,14 @@ class App {
 
   // identity & settings
   std::vector<uint8_t> key_;
+  std::string key_slot_ = "device_key";
+  std::string token_slot_ = "token";
+  bool identity_ephemeral_ = false;
+  bool identity_saved_ = false;
   std::string device_id_;
   std::string name_;
   std::string server_url_;
+  std::string server_label_;
   std::string access_token_;
   TalkMode talk_mode_ = TalkMode::Hold;
   uint8_t volume_ = 70;

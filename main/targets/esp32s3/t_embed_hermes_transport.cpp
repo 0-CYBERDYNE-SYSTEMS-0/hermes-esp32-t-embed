@@ -22,6 +22,16 @@ constexpr size_t kCommandQueueDepth = 1;
 // swallowed the next audio.start). Pointers only; payloads are copied into PSRAM.
 constexpr size_t kSendQueueDepth = 8;
 constexpr uint32_t kWorkerStackSize = 6144;
+// esp_websocket_client 1.4.0 has two STOPPED_BIT ordering races on unicore FreeRTOS:
+// 1) start() clears STOPPED_BIT after xTaskCreate(), so the owner must outrank the
+//    client task during start() or a fast failure (e.g. NXDOMAIN) sets STOPPED_BIT
+//    first and destroy() deadlocks forever.
+// 2) esp_websocket_client_task() touches client->state and selected_for_destroying
+//    after setting STOPPED_BIT, so the owner must rank below the client task during
+//    close()/destroy() or it frees client before vTaskDelete() completes.
+constexpr UBaseType_t kWorkerTaskPriority = tskIDLE_PRIORITY + 2;
+constexpr UBaseType_t kWorkerStartPriority = tskIDLE_PRIORITY + 4;
+constexpr int kClientTaskPriority = tskIDLE_PRIORITY + 3;
 
 void *allocate_message_buffer(size_t len) {
     void *buffer = heap_caps_malloc(len, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
@@ -95,7 +105,7 @@ bool HermesTransport::begin() {
 
     if (!worker_task_ &&
         xTaskCreate(&HermesTransport::worker_task_entry, "hg.ws.owner", kWorkerStackSize, this,
-                    tskIDLE_PRIORITY + 1, &worker_task_) != pdPASS) {
+                    kWorkerTaskPriority, &worker_task_) != pdPASS) {
         vQueueDelete(queue_);
         queue_ = nullptr;
         vQueueDelete(control_queue_);
@@ -315,6 +325,7 @@ void HermesTransport::process_control(ControlCommand &command) {
     config.subprotocol = connection_data_ + url_len_ + 1;
     config.buffer_size = kBufferSize;
     config.task_stack = 6144;
+    config.task_prio = kClientTaskPriority;
     config.disable_auto_reconnect = true;
     config.network_timeout_ms = 10000;
     config.ping_interval_sec = 0;
@@ -335,7 +346,10 @@ void HermesTransport::process_control(ControlCommand &command) {
         destroy_client();
         return;
     }
-    if (esp_websocket_client_start(client_) != ESP_OK) {
+    vTaskPrioritySet(nullptr, kWorkerStartPriority);
+    const esp_err_t started = esp_websocket_client_start(client_);
+    vTaskPrioritySet(nullptr, kWorkerTaskPriority);
+    if (started != ESP_OK) {
         static constexpr char reason[] = "client start failed";
         enqueue(EventType::Closed, active_generation_, reason, sizeof(reason) - 1);
         destroy_client();
