@@ -448,13 +448,19 @@ public:
         return error == ESP_OK;
     }
 
-    void erase_all_board_data() {
-        for (size_t slot = 1; slot <= kMaxServers; ++slot) (void)erase_server_slot(slot);
-        (void)erase_legacy_identity();
-        erase("wifi2_ssid");
-        erase("wifi2_pass");
-        erase("voice_reply");
-        erase("text_size");
+    bool erase_all_board_data() {
+        bool ok = true;
+        for (size_t slot = 1; slot <= kMaxServers; ++slot) ok = erase_server_slot(slot) && ok;
+        ok = erase_legacy_identity() && ok;
+        auto erase_key = [this, &ok](std::string_view k) {
+            erase(k);
+            if (last_error_ != ESP_OK) ok = false;
+        };
+        erase_key("wifi2_ssid");
+        erase_key("wifi2_pass");
+        erase_key("voice_reply");
+        erase_key("text_size");
+        return ok;
     }
 
     bool erase_server_slot(size_t slot) {
@@ -902,7 +908,7 @@ public:
                   .set("internal_largest", static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL)))
                   .set("psram_free", static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_SPIRAM)));
         };
-        app.on_factory_reset = [this]() { storage_.erase_all_board_data(); };
+        app.on_factory_reset = [this]() { return storage_.erase_all_board_data(); };
         load_text_size(app);
         load_voice_reply(app);
         load_servers(app, true);
@@ -1285,7 +1291,8 @@ private:
             app.online() && app.paired()) {
             app.set_server_label(target.name);
             if (!active_server_saved_) {
-                active_server_saved_ = storage_.persist_active_server(target.url);
+                active_server_saved_ = storage_.persist_active_server(target.url) &&
+                                       app.persist_identity();
                 if (!active_server_saved_) {
                     server_notice_ = "SETTING NOT SAVED";
                     t_embed_ui_invalidate_overlays();
@@ -1297,7 +1304,6 @@ private:
             return true;
         }
         bool saved_ok = storage_.persist_active_server(target.url);
-        active_server_saved_ = saved_ok;
         active_server_url_ = target.url;
         audio_.abort();
         clear_prompt_guard();
@@ -1314,6 +1320,8 @@ private:
             std::snprintf(tok_name, sizeof(tok_name), "token");
         }
         app.set_server(target.url, target.name, key_name, tok_name);
+        saved_ok = saved_ok && app.persist_identity();
+        active_server_saved_ = saved_ok;
         refresh_server_menu_labels();
         if (saved_ok) {
             server_notice_ = nullptr;

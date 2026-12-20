@@ -83,6 +83,8 @@ class App {
   // Set storage key names for device key and access token before begin().
   // Empty key_slot forces an ephemeral in-RAM key with no stored token (fail-closed).
   void set_identity_keys(std::string_view key_slot, std::string_view token_slot);
+  // Ensure the active non-ephemeral device key is persisted in storage (retries if a prior write failed).
+  bool persist_identity();
   // Optional display label for the active gateway in the top title bar.
   void set_server_label(std::string_view label);
   const std::string& server_label() const { return server_label_; }
@@ -117,8 +119,8 @@ class App {
   std::function<void(json::Value& report)> on_diag;
   // Recent log lines for `diag log`, oldest first. Ports that keep none leave it unset.
   std::function<std::string()> recent_log;
-  // Optional hook invoked on `factory-reset` to erase port-managed keys (e.g. extra servers).
-  std::function<void()> on_factory_reset;
+  // Optional hook invoked on `factory-reset` to erase port-managed keys (returns true if all cleared).
+  std::function<bool()> on_factory_reset;
 
   // --- introspection --------------------------------------------------------
   Screen screen() const { return model_.screen; }
@@ -222,6 +224,7 @@ class App {
   std::string key_slot_ = "device_key";
   std::string token_slot_ = "token";
   bool identity_ephemeral_ = false;
+  bool identity_saved_ = false;
   std::string device_id_;
   std::string name_;
   std::string server_url_;

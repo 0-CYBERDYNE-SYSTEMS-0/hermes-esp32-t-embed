@@ -318,11 +318,13 @@ int main() {
     write_error = 0;
 
     // Reloading slots after an unsaved switch must preserve the live host (Host Two),
-    // and reselecting Host Two once online retries the NVS save without dropping the link.
+    // and reselecting Host Two once online retries both the server URL and generated key save
+    // without dropping the link.
     app.tick();
     assert(transport.connected_urls.back() == "wss://host-2.example:8443/gadget");
     app.on_transport_open();
     app.on_transport_text(R"({"type":"welcome","paired":true,"heartbeat_s":20})");
+    assert(saved.find("srv2_key") == saved.end());  // key write had failed while write_error was set
     assert(b.storage_.set_server_slot(7, "Host Seven", "wss://host-7.example/gadget"));
     b.load_servers(app);
     assert(b.active_server_slot_ == 2 && app.model().title == "Host Two");
@@ -331,6 +333,7 @@ int main() {
     b.handle_menu_input(app, click);
     assert(b.local_view_ == LocalView::None);
     assert(saved["server"] == "wss://host-2.example:8443/gadget");
+    assert(saved.find("srv2_key") != saved.end() && !saved["srv2_key"].empty());
     assert(transport.closes == closes_before);
     assert(b.storage_.erase_server_slot(7));
 
@@ -446,7 +449,7 @@ int main() {
     hg::Hal h_con = t_con.hal();
     h_con.storage = &b_con.storage_;
     hg::App app_con(h_con, profile);
-    app_con.on_factory_reset = [&]() { b_con.storage_.erase_all_board_data(); };
+    app_con.on_factory_reset = [&]() { return b_con.storage_.erase_all_board_data(); };
     b_con.load_servers(app_con, true);
     app_con.begin();
     const std::string id_a = app_con.device_id();
@@ -467,11 +470,15 @@ int main() {
     app_con.on_transport_open();
     assert(t_con.sent.back()["token"].as_string().empty());
 
-    // Regression 4: Factory reset removes all numbered server slots, keys, tokens, and extra prefs.
+    // Regression 4: Factory reset reports error when erase fails, and removes all numbered
+    // server slots, keys, tokens, and extra prefs when writable.
     assert(b_con.storage_.set_server_slot(2, "Slot B", "wss://slot-b.example/gadget"));
     saved["srv2_key"] = "key-b";
     saved["srv2_tok"] = "tok-b";
     saved["wifi2_ssid"] = "hotspot";
+    erase_error = ESP_ERR_INVALID_STATE;
+    assert(app_con.console("factory-reset") == "@error factory-reset incomplete");
+    erase_error = 0;
     assert(app_con.console("factory-reset").rfind("@ok factory-reset", 0) == 0);
     assert(saved.find("srv1") == saved.end() && saved.find("srv1_key") == saved.end());
     assert(saved.find("srv2") == saved.end() && saved.find("srv2_key") == saved.end());

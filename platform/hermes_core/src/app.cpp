@@ -152,12 +152,26 @@ std::string App::setting(std::string_view key, std::string_view fallback) const 
   return std::string(fallback);
 }
 
+bool App::persist_identity() {
+  if (identity_ephemeral_ || key_slot_.empty() || !hal_.storage || key_.size() != 32) return false;
+  if (identity_saved_) return true;
+  std::string encoded = crypto::base64_encode(key_.data(), key_.size());
+  hal_.storage->set(key_slot_, encoded);
+  auto check = hal_.storage->get(key_slot_);
+  bool ok = !hal_.storage->read_failed() && check && *check == encoded;
+  std::fill(encoded.begin(), encoded.end(), '\0');
+  if (check) std::fill(check->begin(), check->end(), '\0');
+  identity_saved_ = ok;
+  return ok;
+}
+
 void App::load_identity() {
   std::fill(key_.begin(), key_.end(), 0);
   key_.clear();
   std::fill(access_token_.begin(), access_token_.end(), '\0');
   access_token_.clear();
   identity_ephemeral_ = key_slot_.empty();
+  identity_saved_ = false;
   std::string stored;
   bool key_read_failed = false;
   if (!key_slot_.empty() && hal_.storage) {
@@ -177,9 +191,10 @@ void App::load_identity() {
   if (stored.empty() || !crypto::base64_decode(stored, key_) || key_.size() != 32) {
     key_.assign(32, 0);
     hal_.system->random_bytes(key_.data(), key_.size());
-    if (hal_.storage && !key_slot_.empty())
-      hal_.storage->set(key_slot_, crypto::base64_encode(key_.data(), key_.size()));
+    if (hal_.storage && !key_slot_.empty()) (void)persist_identity();
     log(LogLevel::Info, "generated a new device key");
+  } else {
+    identity_saved_ = true;
   }
   std::fill(stored.begin(), stored.end(), '\0');
   device_id_ = proto::device_id_for_key(key_.data(), key_.size());
@@ -1745,13 +1760,26 @@ std::string App::console(std::string_view raw) {
   }
   if (cmd == "forget-key" || cmd == "factory-reset") {
     if (!hal_.storage) return "@error no storage";
+    auto verify_gone = [this](std::string_view k) -> bool {
+      if (k.empty()) return true;
+      auto v = hal_.storage->get(k);
+      bool ok = !hal_.storage->read_failed() && (!v || v->empty());
+      if (v) std::fill(v->begin(), v->end(), '\0');
+      return ok;
+    };
     if (!key_slot_.empty()) hal_.storage->erase(key_slot_);
+    bool ok = verify_gone(key_slot_);
     if (cmd == "factory-reset") {
       if (key_slot_ != "device_key") hal_.storage->erase("device_key");
       if (!token_slot_.empty() && token_slot_ != "token") hal_.storage->erase(token_slot_);
       for (const char* k : kSettingKeys) hal_.storage->erase(k);
       for (const auto& k : profile_.extra_settings) hal_.storage->erase(k);
-      if (on_factory_reset) on_factory_reset();
+      bool board_ok = !on_factory_reset || on_factory_reset();
+      ok = ok && board_ok && verify_gone("device_key") && verify_gone("token") &&
+           verify_gone(token_slot_) && verify_gone("server") && verify_gone("wifi_pass");
+      if (!ok) return "@error factory-reset incomplete";
+    } else if (!ok) {
+      return "@error forget-key failed";
     }
     return "@ok " + cmd + " (restart the device to apply)";
   }
