@@ -1326,7 +1326,7 @@ static void hunt_render_throttled(bool force) {
             char rows[8][40];
             unsigned used_n = 0;
             for (unsigned i = 0; i < THREAT_TRACKED; i++) used_n += hunt.track[i].used ? 1u : 0u;
-            snprintf(rows[0], sizeof(rows[0]), "BUILD %s", HUNT_BUILD_TAG);
+            snprintf(rows[0], sizeof(rows[0]), "BUILD %.33s", HUNT_BUILD_TAG);
             snprintf(rows[1], sizeof(rows[1]), "UP %lus  CAPTURES %lu",
                      (unsigned long)(now / 1000000), (unsigned long)hunt.frames);
             snprintf(rows[2], sizeof(rows[2]), "TRACKS %u  FLOOR %d  HEAP %uK", used_n,
