@@ -466,6 +466,7 @@ int main() {
     const std::string id_a = app_con.device_id();
     saved["device_key"] = "stale-legacy-key";
     saved["token"] = "legacy-tok";
+    saved["leg_srv"] = "wss://slot-a.example/gadget";
     erase_error = ESP_ERR_INVALID_STATE;
     assert(app_con.console("set server wss://blocked.example/gadget") ==
            "@error failed to clear credentials");
@@ -473,6 +474,7 @@ int main() {
     assert(app_con.device_id() == id_a);
     erase_error = 0;
     assert(app_con.console("set server wss://other.example/gadget") == "@ok server");
+    assert(saved.find("leg_srv") == saved.end());  // stale legacy owner cleared before new identity
     assert(app_con.device_id() != id_a);
     assert(saved["srv1_key"] == orig_key_b64);  // Slot 1 untouched
     app_con.on_network(true);
@@ -585,7 +587,9 @@ int main() {
     app_mig.tick();
     app_mig.on_transport_open();
     assert(t_mig.sent.back()["token"].as_string() == "mig-secret-token");
-    // Second boot: migration retries and completes token copy + legacy cleanup.
+    // Second boot: destination copy succeeds even if legacy cleanup erase fails -> activates slot,
+    // and third boot completes legacy cleanup.
+    erase_error = ESP_ERR_INVALID_STATE;
     Board b_mig2;
     assert(b_mig2.storage_.initialize());
     TrackingTransport t_mig2;
@@ -593,6 +597,21 @@ int main() {
     h_mig2.storage = &b_mig2.storage_;
     hg::App app_mig2(h_mig2, profile);
     b_mig2.load_servers(app_mig2, true);
+    erase_error = 0;
+    assert(saved["srv1_key"] == orig_key_b64 && saved["srv1_tok"] == "mig-secret-token");
+    app_mig2.begin();
+    app_mig2.on_network(true);
+    t_mig2.clock += 1000;
+    app_mig2.tick();
+    app_mig2.on_transport_open();
+    assert(t_mig2.sent.back()["token"].as_string() == "mig-secret-token");
+    Board b_mig3;
+    assert(b_mig3.storage_.initialize());
+    TrackingTransport t_mig3;
+    hg::Hal h_mig3 = t_mig3.hal();
+    h_mig3.storage = &b_mig3.storage_;
+    hg::App app_mig3(h_mig3, profile);
+    b_mig3.load_servers(app_mig3, true);
     assert(saved["srv1_key"] == orig_key_b64 && saved["srv1_tok"] == "mig-secret-token");
     assert(saved.find("device_key") == saved.end() && saved.find("token") == saved.end());
     assert(saved.find("leg_srv") == saved.end());

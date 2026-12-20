@@ -347,6 +347,7 @@ public:
         wipe(*bound);
         nvs_handle_t handle;
         esp_err_t error = open(key_name, NVS_READWRITE, &handle);
+        bool copied = false;
         if (error == ESP_OK) {
             if (has_legacy_tok) {
                 error = nvs_set_str(handle, tok_name, legacy_tok->c_str());
@@ -355,26 +356,32 @@ public:
                 error = nvs_set_str(handle, key_name, legacy_key->c_str());
             }
             if (error == ESP_OK) error = nvs_commit(handle);
-            if (error == ESP_OK) {
+            copied = (error == ESP_OK);
+            if (copied) {
+                // Destination credentials are now committed; attempt legacy cleanup
+                // (erasing device_key/token BEFORE leg_srv). Even if cleanup fails,
+                // return true so the caller activates the committed slot credentials
+                // instead of falling back to partially-erased legacy keys.
                 esp_err_t e1 = nvs_erase_key(handle, "device_key");
                 if (e1 == ESP_ERR_NVS_NOT_FOUND) e1 = ESP_OK;
                 esp_err_t e2 = nvs_erase_key(handle, "token");
                 if (e2 == ESP_ERR_NVS_NOT_FOUND) e2 = ESP_OK;
-                error = e1 != ESP_OK ? e1 : e2;
-                if (error == ESP_OK) error = nvs_commit(handle);
-                if (error == ESP_OK) {
+                esp_err_t ce = e1 != ESP_OK ? e1 : e2;
+                if (ce == ESP_OK) ce = nvs_commit(handle);
+                if (ce == ESP_OK) {
                     esp_err_t e3 = nvs_erase_key(handle, "leg_srv");
                     if (e3 == ESP_ERR_NVS_NOT_FOUND) e3 = ESP_OK;
-                    error = e3;
-                    if (error == ESP_OK) error = nvs_commit(handle);
+                    ce = e3;
+                    if (ce == ESP_OK) ce = nvs_commit(handle);
                 }
+                if (ce != ESP_OK) error = ce;
             }
             nvs_close(handle);
         }
         if (legacy_key) wipe(*legacy_key);
         if (legacy_tok) wipe(*legacy_tok);
         last_error_ = error;
-        return error == ESP_OK;
+        return copied;
     }
 
     bool set_server_slot(size_t slot, std::string_view name, std::string_view url) {

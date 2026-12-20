@@ -1674,6 +1674,11 @@ std::string App::console(std::string_view raw) {
         if (rem_key) std::fill(rem_key->begin(), rem_key->end(), '\0');
         if (rem_tok) std::fill(rem_tok->begin(), rem_tok->end(), '\0');
         if (still_present) return "@error failed to clear credentials";
+        hal_.storage->erase("leg_srv");
+        auto rem_leg = hal_.storage->get("leg_srv");
+        bool leg_left = (!rem_leg && hal_.storage->read_failed()) || (rem_leg && !rem_leg->empty());
+        if (rem_leg) std::fill(rem_leg->begin(), rem_leg->end(), '\0');
+        if (leg_left) return "@error failed to clear credentials";
       }
       if (value.empty()) hal_.storage->erase(key);
       else hal_.storage->set(key, value);
