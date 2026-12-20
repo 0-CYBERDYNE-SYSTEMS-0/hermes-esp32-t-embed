@@ -1336,20 +1336,27 @@ private:
                 app.set_identity_keys("device_key", "token");
             }
         } else if (from_storage) {
-            auto bind = storage_.bind_legacy_identity(active_server_url_);
-            if (bind == HermesStorage::LegacyBind::Mismatch) {
-                // Confirmed mismatch: active unslotted URL differs from the gateway that owns
-                // legacy credentials; erase them before begin(), or fall back to ephemeral.
-                if (storage_.erase_legacy_identity()) {
-                    app.set_identity_keys("device_key", "token");
-                } else {
-                    app.set_identity_keys("", "");
-                }
-            } else if (bind == HermesStorage::LegacyBind::StorageError) {
-                // Transient storage failure: preserve existing credentials and fail closed.
+            if (active_server_url_.empty()) {
+                // No persisted server URL: preserve any stored legacy credentials untouched and
+                // fail closed with an ephemeral identity so a compiled default_server_url cannot
+                // receive another gateway's legacy credentials.
                 app.set_identity_keys("", "");
             } else {
-                app.set_identity_keys("device_key", "token");
+                auto bind = storage_.bind_legacy_identity(active_server_url_);
+                if (bind == HermesStorage::LegacyBind::Mismatch) {
+                    // Confirmed mismatch: active unslotted URL differs from the gateway that owns
+                    // legacy credentials; erase them before begin(), or fall back to ephemeral.
+                    if (storage_.erase_legacy_identity()) {
+                        app.set_identity_keys("device_key", "token");
+                    } else {
+                        app.set_identity_keys("", "");
+                    }
+                } else if (bind == HermesStorage::LegacyBind::StorageError) {
+                    // Transient storage failure: preserve existing credentials and fail closed.
+                    app.set_identity_keys("", "");
+                } else {
+                    app.set_identity_keys("device_key", "token");
+                }
             }
         } else if (previous_slot != 0u) {
             active_server_saved_ = false;
@@ -1916,19 +1923,21 @@ private:
                     }
                 }
             }
+            // Clear any matching persisted `server` BEFORE removing the slot record so a failed
+            // `server` erase leaves the slot intact and retryable via SERVERDEL.
+            if (had_old && !storage_.clear_persisted_server_if(old_url)) {
+                wipe(old_url);
+                write_usb("ERR SERVER DELETE FAILED");
+                return false;
+            }
             if (!storage_.erase_server_slot(slot)) {
                 wipe(old_url);
                 write_usb("ERR SERVER DELETE FAILED");
                 return false;
             }
-            bool cleared_ok = !had_old || storage_.clear_persisted_server_if(old_url);
             if (had_old && active_server_url_ == old_url) wipe(active_server_url_);
             wipe(old_url);
             load_servers(app);
-            if (!cleared_ok) {
-                write_usb("ERR SERVER DELETE FAILED");
-                return false;
-            }
             char reply[40];
             std::snprintf(reply, sizeof(reply), "OK SERVER %u DELETED", static_cast<unsigned>(slot));
             write_usb(reply);
