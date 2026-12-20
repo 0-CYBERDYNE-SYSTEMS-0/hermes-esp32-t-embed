@@ -433,8 +433,6 @@ int main() {
     // otherwise rotates identity and never reuses slot credentials.
     saved.clear();
     saved["server"] = "wss://slot-a.example/gadget";
-    saved["device_key"] = orig_key_b64;
-    saved["token"] = "legacy-tok";
     Board b_con;
     assert(b_con.storage_.initialize());
     assert(b_con.storage_.set_server_slot(1, "Slot A", "wss://slot-a.example/gadget"));
@@ -448,6 +446,8 @@ int main() {
     b_con.load_servers(app_con, true);
     app_con.begin();
     const std::string id_a = app_con.device_id();
+    saved["device_key"] = "stale-legacy-key";
+    saved["token"] = "legacy-tok";
     erase_error = ESP_ERR_INVALID_STATE;
     assert(app_con.console("set server wss://blocked.example/gadget") ==
            "@error failed to clear credentials");
@@ -472,6 +472,89 @@ int main() {
     assert(saved.find("srv1") == saved.end() && saved.find("srv1_key") == saved.end());
     assert(saved.find("srv2") == saved.end() && saved.find("srv2_key") == saved.end());
     assert(saved.find("srv2_tok") == saved.end() && saved.find("wifi2_ssid") == saved.end());
+
+    // Regression 5: set_server(url) with default args fails closed (ephemeral key, empty token),
+    // and profile.default_access_token is never sent to a non-default server.
+    saved.clear();
+    saved["device_key"] = orig_key_b64;
+    saved["token"] = "legacy-tok";
+    hg::DeviceProfile tok_profile = profile;
+    tok_profile.default_server_url = "wss://compiled-default.example/gadget";
+    tok_profile.default_access_token = "compiled-secret-token";
+    Board b_tok;
+    assert(b_tok.storage_.initialize());
+    TrackingTransport t_tok;
+    hg::Hal h_tok = t_tok.hal();
+    h_tok.storage = &b_tok.storage_;
+    hg::App app_tok(h_tok, tok_profile);
+    app_tok.begin();
+    const std::string orig_id = app_tok.device_id();
+    app_tok.set_server("wss://default-args.example/gadget");
+    assert(app_tok.device_id() != orig_id);
+    assert(saved["device_key"] == orig_key_b64);  // ephemeral key did not overwrite device_key
+    app_tok.on_network(true);
+    t_tok.clock += 1000;
+    app_tok.tick();
+    app_tok.on_transport_open();
+    assert(t_tok.sent.back()["token"].as_string().empty());
+    // Console switch to a non-default server must NOT substitute default_access_token.
+    assert(app_tok.console("set server wss://other-gw.example/gadget") == "@ok server");
+    t_tok.clock += 1000;
+    app_tok.tick();
+    app_tok.on_transport_open();
+    assert(t_tok.sent.back()["token"].as_string().empty());
+
+    // Regression 6: Transient read failure or corrupt slot record in set_server_slot() aborts
+    // without erasing live credentials.
+    saved.clear();
+    Board b_read;
+    assert(b_read.storage_.initialize());
+    assert(b_read.storage_.set_server_slot(1, "Keep Me", "wss://keep.example/gadget"));
+    saved["srv1_key"] = orig_key_b64;
+    saved["srv1_tok"] = "keep-token";
+    read_error = ESP_ERR_INVALID_STATE;
+    assert(!b_read.storage_.set_server_slot(1, "Overwrite", "wss://other.example/gadget"));
+    read_error = 0;
+    assert(saved["srv1_key"] == orig_key_b64 && saved["srv1_tok"] == "keep-token");
+    saved["srv1"] = "corrupt-no-newline";
+    assert(!b_read.storage_.set_server_slot(1, "Overwrite", "wss://other.example/gadget"));
+    assert(saved["srv1_key"] == orig_key_b64 && saved["srv1_tok"] == "keep-token");
+
+    // Regression 7: Incomplete legacy migration retries token copy and falls back safely on failure.
+    saved.clear();
+    saved["server"] = "wss://mig.example/gadget";
+    saved["device_key"] = orig_key_b64;
+    saved["token"] = "mig-secret-token";
+    saved["leg_srv"] = "wss://mig.example/gadget";
+    saved["srv1"] = "Mig Host\nwss://mig.example/gadget\n0";
+    saved["srv1_key"] = orig_key_b64;  // simulate interrupted migration (key copied, token missed)
+    Board b_mig;
+    assert(b_mig.storage_.initialize());
+    TrackingTransport t_mig;
+    hg::Hal h_mig = t_mig.hal();
+    h_mig.storage = &b_mig.storage_;
+    hg::App app_mig(h_mig, profile);
+    // First boot: write_error blocks migration -> stays on bound legacy creds preserving token.
+    write_error = ESP_ERR_INVALID_STATE;
+    b_mig.load_servers(app_mig, true);
+    write_error = 0;
+    app_mig.begin();
+    app_mig.on_network(true);
+    t_mig.clock += 1000;
+    app_mig.tick();
+    app_mig.on_transport_open();
+    assert(t_mig.sent.back()["token"].as_string() == "mig-secret-token");
+    // Second boot: migration retries and completes token copy + legacy cleanup.
+    Board b_mig2;
+    assert(b_mig2.storage_.initialize());
+    TrackingTransport t_mig2;
+    hg::Hal h_mig2 = t_mig2.hal();
+    h_mig2.storage = &b_mig2.storage_;
+    hg::App app_mig2(h_mig2, profile);
+    b_mig2.load_servers(app_mig2, true);
+    assert(saved["srv1_key"] == orig_key_b64 && saved["srv1_tok"] == "mig-secret-token");
+    assert(saved.find("device_key") == saved.end() && saved.find("token") == saved.end());
+    assert(saved.find("leg_srv") == saved.end());
 }
 '''
         with tempfile.TemporaryDirectory() as tmp:

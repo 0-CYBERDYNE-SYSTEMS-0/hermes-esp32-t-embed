@@ -167,17 +167,25 @@ void App::load_identity() {
   }
   std::fill(stored.begin(), stored.end(), '\0');
   device_id_ = proto::device_id_for_key(key_.data(), key_.size());
+  bool allow_default_token = token_slot_ == "token" &&
+                             !profile_.default_server_url.empty() &&
+                             server_url_ == profile_.default_server_url;
   access_token_ = token_slot_.empty()
                       ? std::string()
-                      : setting(token_slot_, token_slot_ == "token" ? profile_.default_access_token : std::string_view{});
+                      : setting(token_slot_,
+                                allow_default_token ? profile_.default_access_token : std::string_view{});
 }
 
 void App::load_settings(bool load_server) {
   name_ = setting("name", profile_.default_name);
   if (load_server) server_url_ = setting("server", profile_.default_server_url);
+  bool allow_default_token = token_slot_ == "token" &&
+                             !profile_.default_server_url.empty() &&
+                             server_url_ == profile_.default_server_url;
   access_token_ = token_slot_.empty()
                       ? std::string()
-                      : setting(token_slot_, token_slot_ == "token" ? profile_.default_access_token : std::string_view{});
+                      : setting(token_slot_,
+                                allow_default_token ? profile_.default_access_token : std::string_view{});
   talk_mode_ = setting("talk_mode", "hold") == "tap" ? TalkMode::Tap : TalkMode::Hold;
   int vol = std::atoi(setting("volume", "70").c_str());
   volume_ = static_cast<uint8_t>(std::max(0, std::min(100, vol)));
@@ -195,9 +203,9 @@ void App::add_action(Action action) {
 }
 
 void App::begin() {
+  load_settings();
   // Device key: generated once per identity slot, persisted, never crosses gateways.
   load_identity();
-  load_settings();
 
   if (hal_.speaker) {
     Action vol;

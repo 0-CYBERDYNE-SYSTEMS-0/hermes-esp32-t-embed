@@ -229,29 +229,54 @@ public:
         if (!slot_matches) return false;
         char key_name[12], tok_name[12];
         server_identity_keys(slot, gen, key_name, tok_name);
-        if (auto existing = get(key_name); existing && !existing->empty()) {
-            wipe(*existing);
-            return true;
-        }
         auto legacy_key = get("device_key");
-        if (!legacy_key || legacy_key->empty()) {
+        if (!legacy_key && last_error_ != ESP_OK && last_error_ != ESP_ERR_NVS_NOT_FOUND)
+            return false;
+        auto legacy_tok = get("token");
+        if (!legacy_tok && last_error_ != ESP_OK && last_error_ != ESP_ERR_NVS_NOT_FOUND) {
             if (legacy_key) wipe(*legacy_key);
+            return false;
+        }
+        bool has_legacy_key = legacy_key && !legacy_key->empty();
+        bool has_legacy_tok = legacy_tok && !legacy_tok->empty();
+        if (!has_legacy_key && !has_legacy_tok) {
+            if (legacy_key) wipe(*legacy_key);
+            if (legacy_tok) wipe(*legacy_tok);
             return true;
         }
+        auto existing_key = get(key_name);
+        if (!existing_key && last_error_ != ESP_OK && last_error_ != ESP_ERR_NVS_NOT_FOUND) {
+            if (legacy_key) wipe(*legacy_key);
+            if (legacy_tok) wipe(*legacy_tok);
+            return false;
+        }
+        // If the slot already has its own distinct key, do not overwrite it.
+        // If existing_key matches legacy_key, a previous migration was interrupted before
+        // finishing token copy / legacy cleanup, so continue and finish it.
+        if (existing_key && !existing_key->empty() &&
+            (!has_legacy_key || *existing_key != *legacy_key)) {
+            wipe(*existing_key);
+            if (legacy_key) wipe(*legacy_key);
+            if (legacy_tok) wipe(*legacy_tok);
+            return true;
+        }
+        if (existing_key) wipe(*existing_key);
         auto bound = get("leg_srv");
         if (!bound || *bound != target_url) {
-            wipe(*legacy_key);
+            if (legacy_key) wipe(*legacy_key);
+            if (legacy_tok) wipe(*legacy_tok);
             if (bound) wipe(*bound);
             return false;
         }
         wipe(*bound);
-        auto legacy_tok = get("token");
         nvs_handle_t handle;
         esp_err_t error = open(key_name, NVS_READWRITE, &handle);
         if (error == ESP_OK) {
-            error = nvs_set_str(handle, key_name, legacy_key->c_str());
-            if (error == ESP_OK && legacy_tok && !legacy_tok->empty()) {
+            if (has_legacy_tok) {
                 error = nvs_set_str(handle, tok_name, legacy_tok->c_str());
+            }
+            if (error == ESP_OK && has_legacy_key) {
+                error = nvs_set_str(handle, key_name, legacy_key->c_str());
             }
             if (error == ESP_OK) error = nvs_commit(handle);
             if (error == ESP_OK) {
@@ -266,7 +291,7 @@ public:
             }
             nvs_close(handle);
         }
-        wipe(*legacy_key);
+        if (legacy_key) wipe(*legacy_key);
         if (legacy_tok) wipe(*legacy_tok);
         last_error_ = error;
         return error == ESP_OK;
@@ -283,6 +308,13 @@ public:
         std::string old_name, old_url;
         uint8_t old_gen = 0;
         bool had_slot = get_server_slot(slot, old_name, old_url, old_gen);
+        // Only treat a slot as empty on confirmed not-found (get() maps key-not-found to ESP_OK,
+        // and open() reports ESP_ERR_NVS_NOT_FOUND before the namespace exists); abort on read
+        // or parse errors so live credentials behind an unreadable record are never erased.
+        if (!had_slot && last_error_ != ESP_OK && last_error_ != ESP_ERR_NVS_NOT_FOUND) {
+            wipe(old_url);
+            return false;
+        }
         bool same_url = had_slot && old_url == url;
         wipe(old_url);
         uint8_t next_gen = same_url ? old_gen : (had_slot ? static_cast<uint8_t>(old_gen ^ 1u) : 0u);
@@ -396,12 +428,14 @@ public:
         size_t sep = record->find('\n');
         if (sep == std::string::npos || sep == 0 || sep > kMaxServerNameBytes) {
             wipe(*record);
+            last_error_ = ESP_ERR_INVALID_STATE;
             return false;
         }
         size_t sep2 = record->find('\n', sep + 1);
         size_t url_len = sep2 == std::string::npos ? (record->size() - sep - 1) : (sep2 - sep - 1);
         if (url_len == 0 || url_len > 255) {
             wipe(*record);
+            last_error_ = ESP_ERR_INVALID_STATE;
             return false;
         }
         uint8_t parsed_gen = 0;
@@ -409,6 +443,7 @@ public:
             if (record->size() != sep2 + 2 ||
                 ((*record)[sep2 + 1] != '0' && (*record)[sep2 + 1] != '1')) {
                 wipe(*record);
+                last_error_ = ESP_ERR_INVALID_STATE;
                 return false;
             }
             parsed_gen = (*record)[sep2 + 1] == '1' ? 1u : 0u;
@@ -1114,16 +1149,24 @@ private:
             servers_.push_back(std::move(entry));
         }
         refresh_server_menu_labels();
-        if (from_storage) {
+        if (active_server_slot_ != 0u) {
             bool legacy_matches = storage_.bind_legacy_identity(active_server_url_);
-            if (active_server_slot_ != 0u) {
-                if (legacy_matches)
-                    (void)storage_.migrate_legacy_identity(active_server_slot_, active_server_url_);
+            bool migrated = !legacy_matches ||
+                            storage_.migrate_legacy_identity(active_server_slot_, active_server_url_);
+            if (migrated) {
                 char key_name[12], tok_name[12];
                 HermesStorage::server_identity_keys(active_server_slot_, active_gen,
                                                     key_name, tok_name);
                 app.set_identity_keys(key_name, tok_name);
-            } else if (!legacy_matches) {
+            } else {
+                // Legacy credentials belong to this exact gateway (leg_srv == active_server_url_)
+                // but migration to the slot failed: keep using the bound legacy credentials
+                // so pairing/token survive and migration retries next time.
+                app.set_identity_keys("device_key", "token");
+            }
+        } else if (from_storage) {
+            bool legacy_matches = storage_.bind_legacy_identity(active_server_url_);
+            if (!legacy_matches) {
                 // Active unslotted URL differs from the gateway that owns legacy credentials:
                 // erase legacy credentials before begin(), or fall back to an ephemeral key.
                 if (storage_.erase_legacy_identity()) {
@@ -1134,11 +1177,6 @@ private:
             } else {
                 app.set_identity_keys("device_key", "token");
             }
-        } else if (active_server_slot_ != 0u) {
-            char key_name[12], tok_name[12];
-            HermesStorage::server_identity_keys(active_server_slot_, active_gen,
-                                                key_name, tok_name);
-            app.set_identity_keys(key_name, tok_name);
         } else if (previous_slot != 0u) {
             app.set_identity_keys("", "");
         }
@@ -1711,9 +1749,6 @@ private:
                 }
                 if (!active_server_url_.empty()) (void)storage_.bind_legacy_identity(active_server_url_);
                 bool saved = storage_.set_server_slot(slot, name, url);
-                if (saved && !active_server_url_.empty() && url == active_server_url_) {
-                    (void)storage_.migrate_legacy_identity(slot, url);
-                }
                 wipe(url);
                 if (!saved) {
                     write_usb("ERR SERVER SAVE FAILED");

@@ -75,10 +75,11 @@ class App {
   void set_text_size(int size);
   int text_size() const { return text_size_; }
   // Switch active gateway URL live with isolated per-gateway identity keys,
-  // resetting previous-host session state.
+  // resetting previous-host session state. Unspecified (empty) slots fail closed
+  // to an ephemeral key and no token.
   void set_server(std::string_view url, std::string_view label = {},
-                  std::string_view key_slot = "device_key",
-                  std::string_view token_slot = "token");
+                  std::string_view key_slot = {},
+                  std::string_view token_slot = {});
   // Set storage key names for device key and access token before begin().
   // Empty key_slot forces an ephemeral in-RAM key with no stored token (fail-closed).
   void set_identity_keys(std::string_view key_slot, std::string_view token_slot);
