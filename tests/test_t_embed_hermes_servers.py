@@ -761,6 +761,37 @@ int main() {
     assert(b_live.select_server_slot(app_live, 1, true));  // switch live to slot 2 (A)
     assert(saved["srv2_key"] == orig_key_b64 && saved["srv2_tok"] == "live-a-tok");
     assert(saved.find("device_key") == saved.end() && saved.find("leg_srv") == saved.end());
+
+    // Regression 11: Interruption after erasing device_key/token leaves stale leg_srv=A.
+    // Rebooting on unslotted B must clear stale leg_srv before generating B's key (or fail
+    // closed to ephemeral if erasing stale leg_srv fails).
+    saved.clear();
+    saved["server"] = "wss://unslotted-b.example/gadget";
+    saved["leg_srv"] = "wss://old-owner-a.example/gadget";
+    Board b_stale_err;
+    assert(b_stale_err.storage_.initialize());
+    TrackingTransport t_stale_err;
+    hg::Hal h_stale_err = t_stale_err.hal();
+    h_stale_err.storage = &b_stale_err.storage_;
+    hg::App app_stale_err(h_stale_err, profile);
+    erase_error = ESP_ERR_INVALID_STATE;
+    b_stale_err.load_servers(app_stale_err, true);
+    app_stale_err.begin();
+    erase_error = 0;
+    assert(app_stale_err.identity_ephemeral());
+    assert(saved.find("device_key") == saved.end());  // did not write B's key under A's leg_srv
+    // Once writable, reboot clears stale leg_srv and safely creates B's key:
+    Board b_stale_ok;
+    assert(b_stale_ok.storage_.initialize());
+    TrackingTransport t_stale_ok;
+    hg::Hal h_stale_ok = t_stale_ok.hal();
+    h_stale_ok.storage = &b_stale_ok.storage_;
+    hg::App app_stale_ok(h_stale_ok, profile);
+    b_stale_ok.load_servers(app_stale_ok, true);
+    app_stale_ok.begin();
+    assert(!app_stale_ok.identity_ephemeral());
+    assert(saved.find("leg_srv") == saved.end());
+    assert(saved.find("device_key") != saved.end());
 }
 '''
         with tempfile.TemporaryDirectory() as tmp:

@@ -218,7 +218,16 @@ public:
                           (legacy_tok && !legacy_tok->empty());
         if (legacy_key) wipe(*legacy_key);
         if (legacy_tok) wipe(*legacy_tok);
-        if (!has_legacy) return true;
+        if (!has_legacy) {
+            auto stale = get("leg_srv");
+            if (!stale && read_failed()) return false;
+            if (stale && !stale->empty()) {
+                wipe(*stale);
+                erase("leg_srv");
+                if (last_error_ != ESP_OK) return false;
+            }
+            return true;
+        }
         auto bound = get("leg_srv");
         if (!bound && read_failed()) return false;
         if (bound && !bound->empty()) {
@@ -273,7 +282,19 @@ public:
                           (legacy_tok && !legacy_tok->empty());
         if (legacy_key) wipe(*legacy_key);
         if (legacy_tok) wipe(*legacy_tok);
-        if (!has_legacy) return LegacyBind::Matches;
+        if (!has_legacy) {
+            auto stale = get("leg_srv");
+            if (!stale && read_failed()) return LegacyBind::StorageError;
+            if (stale && !stale->empty()) {
+                bool same = *stale == url;
+                wipe(*stale);
+                if (!same) {
+                    erase("leg_srv");
+                    if (last_error_ != ESP_OK) return LegacyBind::StorageError;
+                }
+            }
+            return LegacyBind::Matches;
+        }
         auto bound = get("leg_srv");
         if (!bound && read_failed()) return LegacyBind::StorageError;
         if (bound && !bound->empty()) {
