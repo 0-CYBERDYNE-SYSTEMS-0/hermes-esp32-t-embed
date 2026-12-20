@@ -278,6 +278,16 @@ public:
         return last_error_ == ESP_OK;
     }
 
+    bool erase_legacy_identity_if_owner(std::string_view retired_url) {
+        if (retired_url.empty()) return true;
+        auto owner = get("leg_srv");
+        if (!owner && read_failed()) return false;
+        bool matches = owner && *owner == retired_url;
+        if (owner) wipe(*owner);
+        if (!matches) return true;
+        return erase_legacy_identity();
+    }
+
     bool save_single_server(std::string_view url) {
         auto previous = get("server");
         if (!previous && read_failed()) return false;
@@ -1928,13 +1938,17 @@ private:
                     return false;
                 }
             }
-            // Clear any matching persisted `server` BEFORE removing the slot record so a failed
-            // `server` erase leaves the slot intact and retryable via SERVERDEL.
-            if (had_old && !storage_.clear_persisted_server_if(old_url)) {
+            // Clear any matching persisted `server` and bound legacy credentials BEFORE removing
+            // the slot record so a failure leaves the slot intact and retryable via SERVERDEL.
+            if (had_old &&
+                (!storage_.clear_persisted_server_if(old_url) ||
+                 !storage_.erase_legacy_identity_if_owner(old_url))) {
+                if (active_server_url_ == old_url) active_server_saved_ = false;
                 wipe(old_url);
                 write_usb("ERR SERVER DELETE FAILED");
                 return false;
             }
+            if (had_old && active_server_url_ == old_url) active_server_saved_ = false;
             if (!storage_.erase_server_slot(slot)) {
                 wipe(old_url);
                 write_usb("ERR SERVER DELETE FAILED");
@@ -1983,14 +1997,18 @@ private:
                     wipe(*persisted);
                 }
                 bool url_replacing = had_old && old_url != url;
-                // Clear any matching persisted `server` BEFORE overwriting the slot record so
-                // a failed clear leaves the old slot intact and retryable.
-                if (url_replacing && !storage_.clear_persisted_server_if(old_url)) {
+                // Clear any matching persisted `server` and bound legacy credentials BEFORE
+                // overwriting the slot record so a failure leaves the old slot intact and retryable.
+                if (url_replacing &&
+                    (!storage_.clear_persisted_server_if(old_url) ||
+                     !storage_.erase_legacy_identity_if_owner(old_url))) {
+                    if (active_server_url_ == old_url) active_server_saved_ = false;
                     wipe(old_url);
                     wipe(url);
                     write_usb("ERR SERVER SAVE FAILED");
                     return false;
                 }
+                if (url_replacing && active_server_url_ == old_url) active_server_saved_ = false;
                 bool saved = storage_.set_server_slot(slot, name, url);
                 if (saved && url_replacing && active_server_url_ == old_url)
                     wipe(active_server_url_);
