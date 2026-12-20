@@ -199,13 +199,21 @@ public:
     bool bind_legacy_identity(std::string_view url) {
         if (url.empty() || url.size() > 255) return true;
         auto legacy_key = get("device_key");
+        if (!legacy_key && last_error_ != ESP_OK && last_error_ != ESP_ERR_NVS_NOT_FOUND)
+            return false;
         auto legacy_tok = get("token");
+        if (!legacy_tok && last_error_ != ESP_OK && last_error_ != ESP_ERR_NVS_NOT_FOUND) {
+            if (legacy_key) wipe(*legacy_key);
+            return false;
+        }
         bool has_legacy = (legacy_key && !legacy_key->empty()) ||
                           (legacy_tok && !legacy_tok->empty());
         if (legacy_key) wipe(*legacy_key);
         if (legacy_tok) wipe(*legacy_tok);
         if (!has_legacy) return true;
         auto bound = get("leg_srv");
+        if (!bound && last_error_ != ESP_OK && last_error_ != ESP_ERR_NVS_NOT_FOUND)
+            return false;
         if (bound && !bound->empty()) {
             bool matches = *bound == url;
             wipe(*bound);
@@ -1775,7 +1783,10 @@ private:
             bool server_changed = !previous || previous->empty() || *previous != url;
             if (previous) wipe(*previous);
             auto legacy_owner = storage_.get("leg_srv");
-            bool owner_mismatch = legacy_owner && !legacy_owner->empty() && *legacy_owner != url;
+            bool owner_read_err = !legacy_owner && storage_.last_error() != ESP_OK &&
+                                  storage_.last_error() != ESP_ERR_NVS_NOT_FOUND;
+            bool owner_mismatch = owner_read_err ||
+                                  (legacy_owner && !legacy_owner->empty() && *legacy_owner != url);
             if (legacy_owner) wipe(*legacy_owner);
             if (server_changed || owner_mismatch) {
                 if (!storage_.erase_legacy_identity()) {

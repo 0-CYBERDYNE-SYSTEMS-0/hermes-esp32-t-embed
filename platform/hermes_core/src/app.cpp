@@ -97,7 +97,7 @@ void App::set_text_size(int size) {
 
 void App::set_identity_keys(std::string_view key_slot, std::string_view token_slot) {
   key_slot_ = std::string(key_slot);
-  token_slot_ = std::string(token_slot);
+  token_slot_ = key_slot_.empty() ? std::string() : std::string(token_slot);
 }
 
 void App::set_server_label(std::string_view label) {
@@ -1611,7 +1611,8 @@ std::string App::console(std::string_view raw) {
     std::string value = ks == std::string::npos ? std::string() : trim(std::string_view(rest).substr(ks + 1));
     if (!hal_.storage) return "@error no storage";
     if (key == "server") {
-      bool changed = value != server_url_ || key_slot_ != "device_key";
+      const std::string effective = value.empty() ? profile_.default_server_url : value;
+      bool changed = effective != server_url_ || key_slot_ != "device_key";
       if (changed) {
         hal_.storage->erase("device_key");
         hal_.storage->erase("token");
@@ -1625,7 +1626,7 @@ std::string App::console(std::string_view raw) {
       if (value.empty()) hal_.storage->erase(key);
       else hal_.storage->set(key, value);
       if (changed) {
-        set_server(value, {}, "device_key", "token");
+        set_server(effective, {}, "device_key", "token");
       } else {
         load_settings(true);
         fatal_.clear();

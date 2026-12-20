@@ -497,24 +497,42 @@ int main() {
     app_tok.tick();
     app_tok.on_transport_open();
     assert(t_tok.sent.back()["token"].as_string().empty());
-    // Console switch to a non-default server must NOT substitute default_access_token.
+    // Empty key_slot with non-empty token_slot still fails closed (clears token_slot).
+    saved["token"] = "legacy-tok";
+    app_tok.set_server("wss://mixed-args.example/gadget", {}, {}, "token");
+    t_tok.clock += 1000;
+    app_tok.tick();
+    app_tok.on_transport_open();
+    assert(t_tok.sent.back()["token"].as_string().empty());
+    // Console switch to a non-default server must NOT substitute default_access_token,
+    // and clearing `server` restores profile.default_server_url live.
     assert(app_tok.console("set server wss://other-gw.example/gadget") == "@ok server");
     t_tok.clock += 1000;
     app_tok.tick();
     app_tok.on_transport_open();
     assert(t_tok.sent.back()["token"].as_string().empty());
+    assert(app_tok.console("set server ") == "@ok server");
+    assert(saved.find("server") == saved.end());
+    t_tok.clock += 1000;
+    app_tok.tick();
+    assert(t_tok.connected_urls.back() == "wss://compiled-default.example/gadget");
 
     // Regression 6: Transient read failure or corrupt slot record in set_server_slot() aborts
-    // without erasing live credentials.
+    // without erasing live credentials, and transient read failure in bind_legacy_identity()
+    // aborts without overwriting leg_srv.
     saved.clear();
     Board b_read;
     assert(b_read.storage_.initialize());
     assert(b_read.storage_.set_server_slot(1, "Keep Me", "wss://keep.example/gadget"));
     saved["srv1_key"] = orig_key_b64;
     saved["srv1_tok"] = "keep-token";
+    saved["device_key"] = orig_key_b64;
+    saved["leg_srv"] = "wss://owner-a.example/gadget";
     read_error = ESP_ERR_INVALID_STATE;
     assert(!b_read.storage_.set_server_slot(1, "Overwrite", "wss://other.example/gadget"));
+    assert(!b_read.storage_.bind_legacy_identity("wss://attacker-b.example/gadget"));
     read_error = 0;
+    assert(saved["leg_srv"] == "wss://owner-a.example/gadget");
     assert(saved["srv1_key"] == orig_key_b64 && saved["srv1_tok"] == "keep-token");
     saved["srv1"] = "corrupt-no-newline";
     assert(!b_read.storage_.set_server_slot(1, "Overwrite", "wss://other.example/gadget"));
