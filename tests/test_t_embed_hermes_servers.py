@@ -349,9 +349,20 @@ int main() {
     for (size_t i = 1; i <= 6; ++i) assert(b.storage_.erase_server_slot(i));
     assert(saved.find("srv1_key") == saved.end() && saved.find("srv1_tok") == saved.end());
     b.load_servers(app);
-    assert(b.servers_.empty() && b.active_server_slot_ == 0);
+    assert(b.servers_.empty() && b.active_server_slot_ == 0 && app.identity_ephemeral());
     assert(app.device_id() != id_before_delete && transport.closes > closes_before_delete);
     assert(app.model().title == "TEXT | T-Embed");
+    // Re-adding and selecting the deleted URL while ephemeral must NOT take the fast path;
+    // it switches to the new slot's persisted identity.
+    assert(b.storage_.set_server_slot(1, "Host Two Readded", "wss://host-2.example:8443/gadget"));
+    b.load_servers(app);
+    assert(app.identity_ephemeral());
+    assert(b.select_server_slot(app, 0, true));
+    assert(!app.identity_ephemeral() && saved.find("srv1_key") != saved.end());
+    assert(b.storage_.erase_server_slot(1));
+    b.load_servers(app);
+    assert(b.servers_.empty() && b.active_server_slot_ == 0);
+    b.local_view_ = LocalView::ServerSelect;
     b.render_local_view(app);
     assert(drawn_items.size() == 2 && drawn_items[0] == "USE USB: SERVER 1-8" && drawn_items[1] == "BACK");
 

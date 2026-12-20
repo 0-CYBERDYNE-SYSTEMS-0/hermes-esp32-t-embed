@@ -1772,11 +1772,16 @@ std::string App::console(std::string_view raw) {
     if (cmd == "factory-reset") {
       if (key_slot_ != "device_key") hal_.storage->erase("device_key");
       if (!token_slot_.empty() && token_slot_ != "token") hal_.storage->erase(token_slot_);
-      for (const char* k : kSettingKeys) hal_.storage->erase(k);
-      for (const auto& k : profile_.extra_settings) hal_.storage->erase(k);
+      for (const char* k : kSettingKeys) {
+        hal_.storage->erase(k);
+        ok = ok && verify_gone(k);
+      }
+      for (const auto& k : profile_.extra_settings) {
+        hal_.storage->erase(k);
+        ok = ok && verify_gone(k);
+      }
       bool board_ok = !on_factory_reset || on_factory_reset();
-      ok = ok && board_ok && verify_gone("device_key") && verify_gone("token") &&
-           verify_gone(token_slot_) && verify_gone("server") && verify_gone("wifi_pass");
+      ok = ok && board_ok && verify_gone("device_key") && verify_gone(token_slot_);
       if (!ok) return "@error factory-reset incomplete";
     } else if (!ok) {
       return "@error forget-key failed";

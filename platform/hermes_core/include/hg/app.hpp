@@ -85,6 +85,7 @@ class App {
   void set_identity_keys(std::string_view key_slot, std::string_view token_slot);
   // Ensure the active non-ephemeral device key is persisted in storage (retries if a prior write failed).
   bool persist_identity();
+  bool identity_ephemeral() const { return identity_ephemeral_; }
   // Optional display label for the active gateway in the top title bar.
   void set_server_label(std::string_view label);
   const std::string& server_label() const { return server_label_; }

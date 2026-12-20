@@ -1277,6 +1277,7 @@ private:
                 app.set_identity_keys("device_key", "token");
             }
         } else if (previous_slot != 0u) {
+            active_server_saved_ = false;
             audio_.abort();
             clear_prompt_guard();
             app.set_server(active_server_url_, {}, "", "");
@@ -1288,6 +1289,7 @@ private:
         if (index >= servers_.size()) return false;
         const ServerSlot &target = servers_[index];
         if (!active_server_url_.empty() && target.url == active_server_url_ &&
+            active_server_slot_ == target.slot && !app.identity_ephemeral() &&
             app.online() && app.paired()) {
             app.set_server_label(target.name);
             if (!active_server_saved_) {
