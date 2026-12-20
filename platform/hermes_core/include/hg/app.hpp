@@ -74,8 +74,13 @@ class App {
   // Local reading-text size, 1 (normal) to 3 (extra large). May be set before begin().
   void set_text_size(int size);
   int text_size() const { return text_size_; }
-  // Switch active gateway URL live, resetting previous-host session state.
-  void set_server(std::string_view url, std::string_view label = {});
+  // Switch active gateway URL live with isolated per-gateway identity keys,
+  // resetting previous-host session state.
+  void set_server(std::string_view url, std::string_view label = {},
+                  std::string_view key_slot = "device_key",
+                  std::string_view token_slot = "token");
+  // Set storage key names for device key and access token before begin().
+  void set_identity_keys(std::string_view key_slot, std::string_view token_slot);
   // Optional display label for the active gateway in the top title bar.
   void set_server_label(std::string_view label);
   const std::string& server_label() const { return server_label_; }
@@ -166,7 +171,8 @@ class App {
   void ota_reset();
   bool ota_busy() const;
 
-  void load_settings();
+  void load_identity();
+  void load_settings(bool load_server = true);
   json::Value status_value() const;
   std::string diag_report();
   std::string setting(std::string_view key, std::string_view fallback = {}) const;
@@ -209,6 +215,8 @@ class App {
 
   // identity & settings
   std::vector<uint8_t> key_;
+  std::string key_slot_ = "device_key";
+  std::string token_slot_ = "token";
   std::string device_id_;
   std::string name_;
   std::string server_url_;

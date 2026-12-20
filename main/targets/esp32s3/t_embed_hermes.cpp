@@ -161,6 +161,54 @@ public:
         std::snprintf(key, sizeof(key), "srv%u", static_cast<unsigned>(slot));
     }
 
+    static void server_identity_keys(size_t slot, char (&key_name)[12], char (&tok_name)[12]) {
+        if (slot >= 1 && slot <= kMaxServers) {
+            std::snprintf(key_name, sizeof(key_name), "srv%u_key", static_cast<unsigned>(slot));
+            std::snprintf(tok_name, sizeof(tok_name), "srv%u_tok", static_cast<unsigned>(slot));
+        } else {
+            std::snprintf(key_name, sizeof(key_name), "device_key");
+            std::snprintf(tok_name, sizeof(tok_name), "token");
+        }
+    }
+
+    bool migrate_legacy_identity(size_t slot) {
+        if (slot < 1 || slot > kMaxServers) {
+            last_error_ = ESP_ERR_INVALID_ARG;
+            return false;
+        }
+        char key_name[12], tok_name[12];
+        server_identity_keys(slot, key_name, tok_name);
+        if (auto existing = get(key_name); existing && !existing->empty()) {
+            wipe(*existing);
+            return true;
+        }
+        auto legacy_key = get("device_key");
+        if (!legacy_key || legacy_key->empty()) return true;
+        auto legacy_tok = get("token");
+        nvs_handle_t handle;
+        esp_err_t error = open(key_name, NVS_READWRITE, &handle);
+        if (error == ESP_OK) {
+            error = nvs_set_str(handle, key_name, legacy_key->c_str());
+            if (error == ESP_OK && legacy_tok && !legacy_tok->empty()) {
+                error = nvs_set_str(handle, tok_name, legacy_tok->c_str());
+            }
+            if (error == ESP_OK) error = nvs_commit(handle);
+            if (error == ESP_OK) {
+                esp_err_t e1 = nvs_erase_key(handle, "device_key");
+                if (e1 == ESP_ERR_NVS_NOT_FOUND) e1 = ESP_OK;
+                esp_err_t e2 = nvs_erase_key(handle, "token");
+                if (e2 == ESP_ERR_NVS_NOT_FOUND) e2 = ESP_OK;
+                error = e1 != ESP_OK ? e1 : e2;
+                if (error == ESP_OK) error = nvs_commit(handle);
+            }
+            nvs_close(handle);
+        }
+        wipe(*legacy_key);
+        if (legacy_tok) wipe(*legacy_tok);
+        last_error_ = error;
+        return error == ESP_OK;
+    }
+
     bool set_server_slot(size_t slot, std::string_view name, std::string_view url) {
         if (slot < 1 || slot > kMaxServers || name.empty() ||
             name.size() > kMaxServerNameBytes || url.empty() || url.size() > 255 ||
@@ -169,8 +217,13 @@ public:
             last_error_ = ESP_ERR_INVALID_ARG;
             return false;
         }
-        char key[8];
+        std::string old_name, old_url;
+        bool had_slot = get_server_slot(slot, old_name, old_url);
+        bool url_changed = had_slot && old_url != url;
+        wipe(old_url);
+        char key[8], key_name[12], tok_name[12];
         server_key(slot, key);
+        server_identity_keys(slot, key_name, tok_name);
         std::string record;
         record.reserve(name.size() + 1 + url.size());
         record.append(name);
@@ -180,6 +233,13 @@ public:
         esp_err_t error = open(key, NVS_READWRITE, &handle);
         if (error == ESP_OK) {
             error = nvs_set_str(handle, key, record.c_str());
+            if (error == ESP_OK && url_changed) {
+                esp_err_t e1 = nvs_erase_key(handle, key_name);
+                if (e1 == ESP_ERR_NVS_NOT_FOUND) e1 = ESP_OK;
+                esp_err_t e2 = nvs_erase_key(handle, tok_name);
+                if (e2 == ESP_ERR_NVS_NOT_FOUND) e2 = ESP_OK;
+                error = e1 != ESP_OK ? e1 : e2;
+            }
             if (error == ESP_OK) error = nvs_commit(handle);
             nvs_close(handle);
         }
@@ -193,13 +253,19 @@ public:
             last_error_ = ESP_ERR_INVALID_ARG;
             return false;
         }
-        char key[8];
+        char key[8], key_name[12], tok_name[12];
         server_key(slot, key);
+        server_identity_keys(slot, key_name, tok_name);
         nvs_handle_t handle;
         esp_err_t error = open(key, NVS_READWRITE, &handle);
         if (error == ESP_OK) {
-            error = nvs_erase_key(handle, key);
-            if (error == ESP_ERR_NVS_NOT_FOUND) error = ESP_OK;
+            esp_err_t e0 = nvs_erase_key(handle, key);
+            if (e0 == ESP_ERR_NVS_NOT_FOUND) e0 = ESP_OK;
+            esp_err_t e1 = nvs_erase_key(handle, key_name);
+            if (e1 == ESP_ERR_NVS_NOT_FOUND) e1 = ESP_OK;
+            esp_err_t e2 = nvs_erase_key(handle, tok_name);
+            if (e2 == ESP_ERR_NVS_NOT_FOUND) e2 = ESP_OK;
+            error = e0 != ESP_OK ? e0 : (e1 != ESP_OK ? e1 : e2);
             if (error == ESP_OK) error = nvs_commit(handle);
             nvs_close(handle);
         }
@@ -911,6 +977,14 @@ private:
             servers_.push_back(std::move(entry));
         }
         refresh_server_menu_labels();
+        if (active_server_slot_ != 0u) {
+            if (from_storage) (void)storage_.migrate_legacy_identity(active_server_slot_);
+            char key_name[12], tok_name[12];
+            HermesStorage::server_identity_keys(active_server_slot_, key_name, tok_name);
+            app.set_identity_keys(key_name, tok_name);
+        } else if (from_storage) {
+            app.set_identity_keys("device_key", "token");
+        }
         app.set_server_label(active_name);
     }
 
@@ -939,7 +1013,9 @@ private:
         active_server_url_ = target.url;
         audio_.abort();
         clear_prompt_guard();
-        app.set_server(target.url, target.name);
+        char key_name[12], tok_name[12];
+        HermesStorage::server_identity_keys(target.slot, key_name, tok_name);
+        app.set_server(target.url, target.name, key_name, tok_name);
         refresh_server_menu_labels();
         if (saved_ok) {
             server_notice_ = nullptr;
@@ -1473,6 +1549,9 @@ private:
                     }
                 }
                 bool saved = storage_.set_server_slot(slot, name, url);
+                if (saved && !active_server_url_.empty() && url == active_server_url_) {
+                    (void)storage_.migrate_legacy_identity(slot);
+                }
                 wipe(url);
                 if (!saved) {
                     write_usb("ERR SERVER SAVE FAILED");
@@ -1495,11 +1574,18 @@ private:
                 write_usb("ERR NVS UNAVAILABLE; SETTINGS WERE NOT ERASED");
                 return false;
             }
+            auto previous = storage_.get("server");
+            bool server_changed = previous && !previous->empty() && *previous != url;
+            if (previous) wipe(*previous);
             storage_.set("server", url);
             wipe(url);
             if (storage_.last_error() != ESP_OK) {
                 write_usb("ERR SERVER SAVE FAILED");
                 return false;
+            }
+            if (server_changed) {
+                storage_.erase("device_key");
+                storage_.erase("token");
             }
             write_usb("OK SERVER SAVED; RESTARTING");
             return true;

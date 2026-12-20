@@ -82,8 +82,11 @@ numbered `SERVER <1-8>` slot with a short human-readable label. Because the Funn
 resolves over public DNS with TLS, every saved host works across both Home Wi-Fi (`WIFI`)
 and Phone Hotspot fallback (`WIFI2`), independent of LAN DHCP addresses or host firewalls.
 The active slot's label appears in the Hermes top title bar and **Hermes Agent** menu so
-you can always tell which machine you are talking to, while the board keeps its single
-`device_id` and `device_key` across hosts (approve `hermes gadget pair` once per host).
+you can always tell which machine you are talking to. Each numbered slot stores its own
+isolated device key and optional access token (`srv1_key`..`srv8_key`), so compromising or
+enrolling a new gateway cannot expose credentials for any other gateway; approve
+`hermes gadget pair` once per host. Saving your existing single-server URL into a slot
+migrates its original pairing key into that slot automatically.
 
 After the board restarts, select Hermes again and set the URL reported by `hermes gadget info`:
 
@@ -103,7 +106,7 @@ SERVERUSE 2
 SERVERDEL 2
 ```
 
-Saving or deleting a numbered slot updates NVS immediately without restarting. `SERVERUSE <1-8>` (or selecting an entry in the **Hermes Agent** menu) persists that gateway as the active server, clears the previous host's reply/pairing state, updates the top title bar with the slot name, and reconnects live without rebooting. The device retains its single `device_key`, so once paired with each gateway it reconnects seamlessly whenever you switch. `SERVERS` lists slot numbers and labels only; it never prints URLs.
+Saving or deleting a numbered slot updates NVS immediately without restarting. `SERVERUSE <1-8>` (or selecting an entry in the **Hermes Agent** menu) persists that gateway as the active server, loads that slot's isolated device key and token, clears the previous host's reply/pairing state, updates the top title bar with the slot name, and reconnects live without rebooting. Once paired with each gateway, switching reconnects straight to Ready; overwriting a slot with a different URL or deleting it erases that slot's key and token. `SERVERS` lists slot numbers and labels only; it never prints URLs.
 
 Each successful `WIFI`, `WIFI2`, or single-URL `SERVER` command is saved to NVS and replies `OK ... SAVED; RESTARTING`. The board restarts to the launcher, briefly reconnecting USB; select Hermes again. Wi-Fi credentials and Hermes pairing data are retained in the `hgadget` namespace. If NVS is unavailable, setup reports an error and does not erase it automatically.
 

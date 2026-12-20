@@ -95,12 +95,19 @@ void App::set_text_size(int size) {
   update_model();
 }
 
+void App::set_identity_keys(std::string_view key_slot, std::string_view token_slot) {
+  key_slot_ = key_slot.empty() ? "device_key" : std::string(key_slot);
+  token_slot_ = token_slot.empty() ? "token" : std::string(token_slot);
+}
+
 void App::set_server_label(std::string_view label) {
   server_label_ = std::string(label);
   update_model();
 }
 
-void App::set_server(std::string_view url, std::string_view label) {
+void App::set_server(std::string_view url, std::string_view label,
+                     std::string_view key_slot, std::string_view token_slot) {
+  set_identity_keys(key_slot, token_slot);
   server_url_ = std::string(url);
   server_label_ = std::string(label);
   fatal_.clear();
@@ -124,6 +131,7 @@ void App::set_server(std::string_view url, std::string_view label) {
     hal_.transport->close();
     drop_session("switched server");
   }
+  load_identity();
   last_close_.clear();
   backoff_ = 0;
   if (phase_ != Phase::Boot) {
@@ -144,10 +152,27 @@ std::string App::setting(std::string_view key, std::string_view fallback) const 
   return std::string(fallback);
 }
 
-void App::load_settings() {
+void App::load_identity() {
+  std::fill(key_.begin(), key_.end(), 0);
+  key_.clear();
+  std::fill(access_token_.begin(), access_token_.end(), '\0');
+  access_token_.clear();
+  std::string stored = setting(key_slot_);
+  if (stored.empty() || !crypto::base64_decode(stored, key_) || key_.size() != 32) {
+    key_.assign(32, 0);
+    hal_.system->random_bytes(key_.data(), key_.size());
+    if (hal_.storage) hal_.storage->set(key_slot_, crypto::base64_encode(key_.data(), key_.size()));
+    log(LogLevel::Info, "generated a new device key");
+  }
+  std::fill(stored.begin(), stored.end(), '\0');
+  device_id_ = proto::device_id_for_key(key_.data(), key_.size());
+  access_token_ = setting(token_slot_, token_slot_ == "token" ? profile_.default_access_token : std::string_view{});
+}
+
+void App::load_settings(bool load_server) {
   name_ = setting("name", profile_.default_name);
-  server_url_ = setting("server", profile_.default_server_url);
-  access_token_ = setting("token", profile_.default_access_token);
+  if (load_server) server_url_ = setting("server", profile_.default_server_url);
+  access_token_ = setting(token_slot_, token_slot_ == "token" ? profile_.default_access_token : std::string_view{});
   talk_mode_ = setting("talk_mode", "hold") == "tap" ? TalkMode::Tap : TalkMode::Hold;
   int vol = std::atoi(setting("volume", "70").c_str());
   volume_ = static_cast<uint8_t>(std::max(0, std::min(100, vol)));
@@ -165,15 +190,8 @@ void App::add_action(Action action) {
 }
 
 void App::begin() {
-  // Device key: generated once, persisted, never leaves the device after enrollment.
-  std::string stored = setting("device_key");
-  if (stored.empty() || !crypto::base64_decode(stored, key_) || key_.size() != 32) {
-    key_.assign(32, 0);
-    hal_.system->random_bytes(key_.data(), key_.size());
-    if (hal_.storage) hal_.storage->set("device_key", crypto::base64_encode(key_.data(), key_.size()));
-    log(LogLevel::Info, "generated a new device key");
-  }
-  device_id_ = proto::device_id_for_key(key_.data(), key_.size());
+  // Device key: generated once per identity slot, persisted, never crosses gateways.
+  load_identity();
   load_settings();
 
   if (hal_.speaker) {
@@ -1580,7 +1598,7 @@ std::string App::console(std::string_view raw) {
     if (!hal_.storage) return "@error no storage";
     if (value.empty()) hal_.storage->erase(key);
     else hal_.storage->set(key, value);
-    load_settings();
+    load_settings(key == "server");
     if (key == "server" || key == "token") {
       // Reconnect with the new endpoint or credentials.
       fatal_.clear();
@@ -1637,8 +1655,10 @@ std::string App::console(std::string_view raw) {
   }
   if (cmd == "forget-key" || cmd == "factory-reset") {
     if (!hal_.storage) return "@error no storage";
-    hal_.storage->erase("device_key");
+    hal_.storage->erase(key_slot_);
     if (cmd == "factory-reset") {
+      if (key_slot_ != "device_key") hal_.storage->erase("device_key");
+      if (token_slot_ != "token") hal_.storage->erase(token_slot_);
       for (const char* k : kSettingKeys) hal_.storage->erase(k);
       for (const auto& k : profile_.extra_settings) hal_.storage->erase(k);
     }

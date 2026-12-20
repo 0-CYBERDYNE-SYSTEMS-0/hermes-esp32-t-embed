@@ -96,6 +96,12 @@ struct FakeDisplay {
 struct TrackingTransport final : FakeHal {
     std::vector<std::string> connected_urls;
     unsigned closes = 0;
+    unsigned rng_seed = 0;
+    void random_bytes(uint8_t* out, size_t size) override {
+        ++rng_seed;
+        for (size_t i = 0; i < size; ++i)
+            out[i] = static_cast<uint8_t>((i + rng_seed * 37u) & 0xffu);
+    }
     void connect(const std::string& url, const std::string&) override {
         connected_urls.push_back(url);
     }
@@ -156,11 +162,15 @@ int main() {
     assert(format_server_menu_label("Host Alpha", true) == "HOST ALPHA - ACTIVE");
     assert(format_server_menu_label("Node (2)", false) == "NODE  2 ");
 
-    // Storage round-trip preserves Wi-Fi credentials and device_key.
+    // Storage round-trip preserves Wi-Fi credentials and migrates legacy device_key/token
+    // exclusively into the original gateway slot without sharing them with other slots.
     Board b;
     assert(b.storage_.initialize());
     b.storage_.set("wifi_ssid", "home-net");
-    b.storage_.set("device_key", "existing-device-key");
+    // Valid 32-byte base64 key representing a pre-existing paired gateway.
+    const std::string orig_key_b64 = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=";
+    b.storage_.set("device_key", orig_key_b64);
+    b.storage_.set("token", "gw1-secret-token");
     b.storage_.set("server", "wss://host-1.example/gadget");
     assert(b.storage_.set_server_slot(1, "Host One", "wss://host-1.example/gadget"));
     assert(b.storage_.set_server_slot(2, "Host Two", "wss://host-2.example:8443/gadget"));
@@ -172,7 +182,7 @@ int main() {
     assert(!b.storage_.set_server_slot(9, "Bad", "wss://host-9.example/gadget"));
     assert(!b.storage_.set_server_slot(1, "Bad\nName", "wss://host-1.example/gadget"));
     assert(b.storage_.get("wifi_ssid") == "home-net");
-    assert(b.storage_.get("device_key") == "existing-device-key");
+    assert(b.storage_.get("device_key") == orig_key_b64);
 
     // Atomic slot overwrite: a failed write leaves the previous name/URL pair completely intact.
     write_error = ESP_ERR_INVALID_STATE;
@@ -188,10 +198,15 @@ int main() {
     assert(b.active_server_slot_ == 1);
     assert(b.servers_[0].menu_label == "HOST ONE - ACTIVE");
     assert(b.servers_.back().menu_label == "HOST ONE COPY");
+    // Legacy key and token were migrated exclusively to Slot 1 and removed from legacy keys.
+    assert(saved["srv1_key"] == orig_key_b64);
+    assert(saved["srv1_tok"] == "gw1-secret-token");
+    assert(saved.find("device_key") == saved.end());
+    assert(saved.find("token") == saved.end());
     assert(b.storage_.erase_server_slot(8));
 
-    // Live switching updates NVS, clears previous reply/pairing state, updates top-bar title,
-    // and keeps the device identity name sent in hello unchanged.
+    // Live switching updates NVS, isolates per-gateway keys and tokens, clears previous
+    // reply/pairing state, updates top-bar title, and keeps hello.name unchanged.
     TrackingTransport transport;
     hg::Hal hal = transport.hal();
     hal.storage = &b.storage_;
@@ -202,6 +217,7 @@ int main() {
     b.load_servers(app, true);
     assert(b.servers_.size() == 6 && b.active_server_slot_ == 1);
     app.begin();
+    const std::string slot1_device_id = app.device_id();
     assert(app.model().title == "Host One");
     app.on_network(true);
     transport.clock += 1000;
@@ -209,9 +225,10 @@ int main() {
     assert(transport.connected_urls.size() == 1 &&
            transport.connected_urls.back() == "wss://host-1.example/gadget");
     app.on_transport_open();
-    // Verify hello still reports the device name, not the server label.
+    // Verify hello reports device name "T-Embed" and Slot 1's migrated token.
     assert(!transport.sent.empty() && transport.sent.back()["type"].as_string() == "hello");
     assert(transport.sent.back()["name"].as_string() == "T-Embed");
+    assert(transport.sent.back()["token"].as_string() == "gw1-secret-token");
     app.on_transport_text(R"({"type":"welcome","paired":true,"heartbeat_s":20})");
     app.on_transport_text(R"({"type":"reply","text":"Reply from Host One","turn":"t1"})");
     app.on_transport_text(R"({"type":"turn.end","turn":"t1","outcome":"success"})");
@@ -238,10 +255,40 @@ int main() {
     assert(!app.online() && !app.paired());
     assert(app.model().body.empty());
     assert(app.model().title == "Host Six");
+    assert(app.device_id() != slot1_device_id);
+    assert(saved["srv6_key"] != orig_key_b64 && !saved["srv6_key"].empty());
     assert(transport.closes == 1);
     app.tick();
     assert(transport.connected_urls.size() == 2 &&
            transport.connected_urls.back() == "wss://host-6.example:8443/gadget");
+    // Host Six must NOT receive Host One's token or device key on handshake/enrollment.
+    app.on_transport_open();
+    assert(transport.sent.back()["type"].as_string() == "hello");
+    assert(transport.sent.back()["device_id"].as_string() == app.device_id());
+    assert(transport.sent.back()["token"].as_string().empty());
+    app.on_transport_text(R"({"type":"challenge","nonce":"bm9uY2U=","enrolled":false})");
+    assert(transport.sent.back()["type"].as_string() == "auth");
+    assert(transport.sent.back()["key"].as_string() == saved["srv6_key"]);
+    assert(transport.sent.back()["key"].as_string() != orig_key_b64);
+
+    // Changing volume via console while on Slot 6 must not clobber Slot 6's identity/token.
+    (void)app.console("set volume 55");
+    app.on_transport_text(R"({"type":"welcome","paired":true,"heartbeat_s":20})");
+    assert(app.online() && app.paired());
+
+    // Renaming a slot without changing its URL preserves its key; changing URL erases old key/token.
+    const std::string slot6_key_before = saved["srv6_key"];
+    saved["srv6_tok"] = "gw6-secret-token";
+    assert(b.storage_.set_server_slot(6, "Host Six Renamed", "wss://host-6.example:8443/gadget"));
+    assert(saved["srv6_key"] == slot6_key_before && saved["srv6_tok"] == "gw6-secret-token");
+    assert(b.storage_.set_server_slot(6, "Host Six Replaced", "wss://host-6b.example:8443/gadget"));
+    assert(saved.find("srv6_key") == saved.end() && saved.find("srv6_tok") == saved.end());
+    // Restore original Host Six URL for subsequent checks.
+    assert(b.storage_.set_server_slot(6, "Host Six", "wss://host-6.example:8443/gadget"));
+    b.load_servers(app);
+    // Drop back offline before testing offline menu.
+    app.on_network(false);
+    app.on_network(true);
 
     // Offline menu also offers HERMES AGENT at index 0 so a dead host can be switched away from.
     b.open_action_menu(app);
@@ -286,9 +333,10 @@ int main() {
     app.set_voice_replies_enabled(false);
     assert(app.model().title == "TEXT | Host Two");
 
-    // Deleting all slots returns to the empty placeholder view and clears title override.
+    // Deleting all slots returns to the empty placeholder view, erases slot keys, and clears title override.
     b.local_view_ = LocalView::ServerSelect;
     for (size_t i = 1; i <= 6; ++i) assert(b.storage_.erase_server_slot(i));
+    assert(saved.find("srv1_key") == saved.end() && saved.find("srv1_tok") == saved.end());
     b.load_servers(app);
     assert(b.servers_.empty() && b.active_server_slot_ == 0);
     assert(app.model().title == "TEXT | T-Embed");
