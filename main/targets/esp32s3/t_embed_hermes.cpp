@@ -1342,9 +1342,10 @@ private:
             }
         } else if (previous_slot != 0u) {
             active_server_saved_ = false;
+            wipe(active_server_url_);
             audio_.abort();
             clear_prompt_guard();
-            app.set_server(active_server_url_, {}, "", "");
+            app.set_server({}, {}, "", "");
         }
         app.set_server_label(active_name);
     }
@@ -1356,14 +1357,13 @@ private:
             active_server_slot_ == target.slot && !app.identity_ephemeral() &&
             app.online() && app.paired()) {
             app.set_server_label(target.name);
+            bool url_ok = active_server_saved_ || storage_.persist_active_server(target.url);
+            bool id_ok = app.persist_identity();
+            active_server_saved_ = url_ok && id_ok;
             if (!active_server_saved_) {
-                active_server_saved_ = storage_.persist_active_server(target.url) &&
-                                       app.persist_identity();
-                if (!active_server_saved_) {
-                    server_notice_ = "SETTING NOT SAVED";
-                    t_embed_ui_invalidate_overlays();
-                    return false;
-                }
+                server_notice_ = "SETTING NOT SAVED";
+                t_embed_ui_invalidate_overlays();
+                return false;
             }
             server_notice_ = nullptr;
             if (close_menu) local_view_ = LocalView::None;
@@ -1894,9 +1894,19 @@ private:
                 write_usb("ERR NVS UNAVAILABLE; SETTINGS WERE NOT ERASED");
                 return false;
             }
+            bool deleting_active = (slot == active_server_slot_);
             if (!storage_.erase_server_slot(slot)) {
                 write_usb("ERR SERVER DELETE FAILED");
                 return false;
+            }
+            if (deleting_active) {
+                storage_.erase("server");
+                wipe(active_server_url_);
+                if (storage_.last_error() != ESP_OK) {
+                    load_servers(app);
+                    write_usb("ERR SERVER DELETE FAILED");
+                    return false;
+                }
             }
             load_servers(app);
             char reply[40];
