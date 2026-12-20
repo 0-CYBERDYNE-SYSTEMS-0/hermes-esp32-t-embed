@@ -792,6 +792,30 @@ int main() {
     assert(!app_stale_ok.identity_ephemeral());
     assert(saved.find("leg_srv") == saved.end());
     assert(saved.find("device_key") != saved.end());
+
+    // Regression 12: Returning to legacy gateway A via save_single_server("A") after switching
+    // to numbered slot B preserves A's bound legacy credentials, while switching to C retires them
+    // (and a failed write preserves B/A untouched).
+    saved.clear();
+    saved["server"] = "wss://slot-b.example/gadget";
+    saved["device_key"] = orig_key_b64;
+    saved["token"] = "owner-a-token";
+    saved["leg_srv"] = "wss://owner-a.example/gadget";
+    Board b_ret;
+    assert(b_ret.storage_.initialize());
+    write_error = ESP_ERR_INVALID_STATE;
+    assert(!b_ret.storage_.save_single_server("wss://owner-c.example/gadget"));
+    write_error = 0;
+    assert(saved["server"] == "wss://slot-b.example/gadget");
+    assert(saved["device_key"] == orig_key_b64 && saved["token"] == "owner-a-token");
+    assert(b_ret.storage_.save_single_server("wss://owner-a.example/gadget"));
+    assert(saved["server"] == "wss://owner-a.example/gadget");
+    assert(saved["device_key"] == orig_key_b64 && saved["token"] == "owner-a-token");
+    assert(saved["leg_srv"] == "wss://owner-a.example/gadget");
+    assert(b_ret.storage_.save_single_server("wss://owner-c.example/gadget"));
+    assert(saved["server"] == "wss://owner-c.example/gadget");
+    assert(saved.find("device_key") == saved.end() && saved.find("token") == saved.end());
+    assert(saved.find("leg_srv") == saved.end());
 }
 '''
         with tempfile.TemporaryDirectory() as tmp:

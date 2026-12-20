@@ -267,6 +267,25 @@ public:
         return last_error_ == ESP_OK;
     }
 
+    bool save_single_server(std::string_view url) {
+        auto previous = get("server");
+        if (!previous && read_failed()) return false;
+        bool server_changed = !previous || previous->empty() || *previous != url;
+        if (previous) wipe(*previous);
+        auto legacy_owner = get("leg_srv");
+        if (!legacy_owner && read_failed()) return false;
+        bool owner_matches = legacy_owner && !legacy_owner->empty() && *legacy_owner == url;
+        bool owner_mismatch = legacy_owner && !legacy_owner->empty() && *legacy_owner != url;
+        if (legacy_owner) wipe(*legacy_owner);
+        // Bind any unbound legacy credentials to the previous URL and commit `server` BEFORE
+        // retiring old credentials so a failed URL write preserves the previous pairing.
+        if (!persist_active_server(url)) return false;
+        if (!owner_matches && (server_changed || owner_mismatch)) {
+            (void)erase_legacy_identity();
+        }
+        return true;
+    }
+
     enum class LegacyBind : uint8_t { Matches, Mismatch, StorageError };
 
     LegacyBind bind_legacy_identity(std::string_view url) {
@@ -1923,33 +1942,12 @@ private:
                 write_usb("ERR NVS UNAVAILABLE; SETTINGS WERE NOT ERASED");
                 return false;
             }
-            auto previous = storage_.get("server");
-            if (!previous && storage_.read_failed()) {
-                wipe(url);
-                write_usb("ERR SERVER SAVE FAILED");
-                return false;
-            }
-            bool server_changed = !previous || previous->empty() || *previous != url;
-            if (previous) wipe(*previous);
-            auto legacy_owner = storage_.get("leg_srv");
-            if (!legacy_owner && storage_.read_failed()) {
-                wipe(url);
-                write_usb("ERR SERVER SAVE FAILED");
-                return false;
-            }
-            bool owner_mismatch = legacy_owner && !legacy_owner->empty() && *legacy_owner != url;
-            if (legacy_owner) wipe(*legacy_owner);
-            // Bind any unbound legacy credentials to the previous URL and commit `server` BEFORE
-            // retiring the old credentials so a failed URL write preserves the previous pairing.
-            if (!storage_.persist_active_server(url)) {
-                wipe(url);
-                write_usb("ERR SERVER SAVE FAILED");
-                return false;
-            }
-            if (server_changed || owner_mismatch) {
-                (void)storage_.erase_legacy_identity();
-            }
+            bool saved = storage_.save_single_server(url);
             wipe(url);
+            if (!saved) {
+                write_usb("ERR SERVER SAVE FAILED");
+                return false;
+            }
             write_usb("OK SERVER SAVED; RESTARTING");
             return true;
         } else if (!line.empty()) {
