@@ -4,10 +4,12 @@ This guide is for the standard T-Embed ESP32-S3R8 running the three-app launcher
 
 ## Set up the Hermes Gadget gateway
 
-Install and configure [Hermes Agent](https://github.com/NousResearch/hermes-agent) on the gateway computer first, including a working model provider and speech configuration. Then install the community Gadget platform plugin at its tested revision, enable it, restart the gateway, and ask it for the device URL:
+Install and configure [Hermes Agent](https://github.com/NousResearch/hermes-agent) on each gateway computer first, including a working model provider and speech configuration. Then install the community Gadget platform plugin (from the curated plugin catalog or at the pinned revision below), enable it, restart the gateway, and ask it for the device URL:
 
 ```sh
-hermes plugins install https://github.com/Adolanium/hermes-gadget-sdk.git#plugin --ref c3df35f82746d1f711ee1ee885d46552210dac2a --enable
+hermes plugins install gadget --enable
+# Or pinned to an explicit revision:
+# hermes plugins install https://github.com/Adolanium/hermes-gadget-sdk.git#plugin --ref c3df35f82746d1f711ee1ee885d46552210dac2a --enable
 hermes config set platforms.gadget.enabled true
 hermes gateway restart
 hermes gadget info
@@ -64,6 +66,24 @@ uses `tailscale funnel --bg http://127.0.0.1:8765`. Take the hostname printed by
 Tailscale and set the board's server to `wss://<that-hostname>/gadget` (default HTTPS
 port 443). Keep the gateway computer awake. This changes the gateway's exposure to
 the public internet; confirm that is intended before running the Funnel command.
+
+When connecting the T-Embed to multiple Hermes instances across a tailnet, Tailscale
+Funnel toggles public exposure **per HTTPS port** (ports `443`, `8443`, and `10000`). If
+a host already serves private tailnet-only services on port `443`, keep `443` private and
+expose Hermes Gadget on a dedicated free Funnel port instead:
+
+```sh
+tailscale funnel --bg --https=8443 http://127.0.0.1:8765
+# or --https=10000 if 8443 is already in use by tailnet-only Serve routes
+```
+
+Save each host's resulting `wss://<machine>.<tailnet>.ts.net:<port>/gadget` URL in a
+numbered `SERVER <1-8>` slot with a short human-readable label. Because the Funnel URL
+resolves over public DNS with TLS, every saved host works across both Home Wi-Fi (`WIFI`)
+and Phone Hotspot fallback (`WIFI2`), independent of LAN DHCP addresses or host firewalls.
+The active slot's label appears in the Hermes top title bar and **Hermes Agent** menu so
+you can always tell which machine you are talking to, while the board keeps its single
+`device_id` and `device_key` across hosts (approve `hermes gadget pair` once per host).
 
 After the board restarts, select Hermes again and set the URL reported by `hermes gadget info`:
 
@@ -122,7 +142,7 @@ STATUS
 DIAG
 ```
 
-`STATUS` reports whether primary Wi-Fi, fallback Wi-Fi, and a server URL are configured, the active Wi-Fi profile (`PRIMARY` or `FALLBACK`), selection mode (`AUTO` or `MANUAL`), Wi-Fi up/down, the Hermes screen state, pairing state, mic/speaker readiness, and NVS readiness. `DIAG` reports free/largest internal memory, free PSRAM, and NVS, Wi-Fi, mic, and speaker error names. Neither command prints the SSID, password, server URL, or pairing key. `HELP` lists all supported commands; there is no command for reading stored credentials.
+`STATUS` reports whether primary Wi-Fi, fallback Wi-Fi, and a server URL are configured, the active Wi-Fi profile (`PRIMARY` or `FALLBACK`), selection mode (`AUTO` or `MANUAL`), the configured server slot count (`SERVERS`) and active slot number (`ACTIVE_SERVER`), Wi-Fi up/down, the Hermes screen state, pairing state, mic/speaker readiness, and NVS readiness. `DIAG` reports free/largest internal memory, free PSRAM, and NVS, Wi-Fi, mic, and speaker error names. Neither command prints the SSID, password, server URL, or pairing key. `SERVERS` lists configured slot numbers and labels only, never URLs. `HELP` lists all supported commands; there is no command for reading stored credentials.
 
 ## Speaker wiring
 
