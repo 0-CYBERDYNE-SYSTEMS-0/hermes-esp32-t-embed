@@ -1914,13 +1914,18 @@ private:
             }
             std::string old_name, old_url;
             bool had_old = storage_.get_server_slot(slot, old_name, old_url);
-            if (!had_old) {
+            if (!had_old && storage_.read_failed()) {
                 for (const auto &entry : servers_) {
                     if (entry.slot == slot) {
                         old_url = entry.url;
                         had_old = true;
                         break;
                     }
+                }
+                if (!had_old) {
+                    wipe(old_url);
+                    write_usb("ERR SERVER DELETE FAILED");
+                    return false;
                 }
             }
             // Clear any matching persisted `server` BEFORE removing the slot record so a failed
@@ -1977,10 +1982,18 @@ private:
                     (void)storage_.ensure_legacy_bound(*persisted);
                     wipe(*persisted);
                 }
+                bool url_replacing = had_old && old_url != url;
+                // Clear any matching persisted `server` BEFORE overwriting the slot record so
+                // a failed clear leaves the old slot intact and retryable.
+                if (url_replacing && !storage_.clear_persisted_server_if(old_url)) {
+                    wipe(old_url);
+                    wipe(url);
+                    write_usb("ERR SERVER SAVE FAILED");
+                    return false;
+                }
                 bool saved = storage_.set_server_slot(slot, name, url);
-                bool url_replaced = saved && had_old && old_url != url;
-                bool cleared_ok = !url_replaced || storage_.clear_persisted_server_if(old_url);
-                if (url_replaced && active_server_url_ == old_url) wipe(active_server_url_);
+                if (saved && url_replacing && active_server_url_ == old_url)
+                    wipe(active_server_url_);
                 wipe(old_url);
                 wipe(url);
                 if (!saved) {
@@ -1988,10 +2001,6 @@ private:
                     return false;
                 }
                 load_servers(app);
-                if (!cleared_ok) {
-                    write_usb("ERR SERVER SAVE FAILED");
-                    return false;
-                }
                 char reply[40];
                 std::snprintf(reply, sizeof(reply), "OK SERVER %u SAVED", static_cast<unsigned>(slot));
                 write_usb(reply);
