@@ -1250,13 +1250,19 @@ private:
             // pair a later reread of `server` with another gateway's legacy credentials.
             app.set_identity_keys("", "");
         } else if (active_server_slot_ != 0u) {
+            auto bind = HermesStorage::LegacyBind::Mismatch;
             bool migrated = true;
             if (active_server_saved_) {
-                auto bind = storage_.bind_legacy_identity(active_server_url_);
-                migrated = bind != HermesStorage::LegacyBind::Matches ||
-                           storage_.migrate_legacy_identity(active_server_slot_, active_server_url_);
+                bind = storage_.bind_legacy_identity(active_server_url_);
+                if (bind == HermesStorage::LegacyBind::Matches) {
+                    migrated = storage_.migrate_legacy_identity(active_server_slot_, active_server_url_);
+                }
             }
-            if (migrated) {
+            if (bind == HermesStorage::LegacyBind::StorageError) {
+                // Transient storage failure while checking legacy ownership: fail closed with
+                // ephemeral identity so we never overwrite an empty slot and strand legacy pairing.
+                app.set_identity_keys("", "");
+            } else if (migrated) {
                 char key_name[12], tok_name[12];
                 HermesStorage::server_identity_keys(active_server_slot_, active_gen,
                                                     key_name, tok_name);
@@ -1316,20 +1322,26 @@ private:
         active_server_url_ = target.url;
         audio_.abort();
         clear_prompt_guard();
+        auto bind = storage_.bind_legacy_identity(target.url);
         bool migrated = true;
-        if (storage_.bind_legacy_identity(target.url) == HermesStorage::LegacyBind::Matches) {
+        if (bind == HermesStorage::LegacyBind::Matches) {
             migrated = storage_.migrate_legacy_identity(target.slot, target.url);
         }
-        char key_name[12], tok_name[12];
-        if (migrated) {
-            HermesStorage::server_identity_keys(target.slot, target.identity_gen,
-                                                key_name, tok_name);
+        if (bind == HermesStorage::LegacyBind::StorageError) {
+            app.set_server(target.url, target.name, "", "");
+            saved_ok = false;
         } else {
-            std::snprintf(key_name, sizeof(key_name), "device_key");
-            std::snprintf(tok_name, sizeof(tok_name), "token");
+            char key_name[12], tok_name[12];
+            if (migrated) {
+                HermesStorage::server_identity_keys(target.slot, target.identity_gen,
+                                                    key_name, tok_name);
+            } else {
+                std::snprintf(key_name, sizeof(key_name), "device_key");
+                std::snprintf(tok_name, sizeof(tok_name), "token");
+            }
+            app.set_server(target.url, target.name, key_name, tok_name);
+            saved_ok = saved_ok && app.persist_identity();
         }
-        app.set_server(target.url, target.name, key_name, tok_name);
-        saved_ok = saved_ok && app.persist_identity();
         active_server_saved_ = saved_ok;
         refresh_server_menu_labels();
         if (saved_ok) {
@@ -1906,19 +1918,17 @@ private:
             }
             bool owner_mismatch = legacy_owner && !legacy_owner->empty() && *legacy_owner != url;
             if (legacy_owner) wipe(*legacy_owner);
-            if (server_changed || owner_mismatch) {
-                if (!storage_.erase_legacy_identity()) {
-                    wipe(url);
-                    write_usb("ERR SERVER SAVE FAILED");
-                    return false;
-                }
-            }
-            storage_.set("server", url);
-            wipe(url);
-            if (storage_.last_error() != ESP_OK) {
+            // Bind any unbound legacy credentials to the previous URL and commit `server` BEFORE
+            // retiring the old credentials so a failed URL write preserves the previous pairing.
+            if (!storage_.persist_active_server(url)) {
+                wipe(url);
                 write_usb("ERR SERVER SAVE FAILED");
                 return false;
             }
+            if (server_changed || owner_mismatch) {
+                (void)storage_.erase_legacy_identity();
+            }
+            wipe(url);
             write_usb("OK SERVER SAVED; RESTARTING");
             return true;
         } else if (!line.empty()) {
