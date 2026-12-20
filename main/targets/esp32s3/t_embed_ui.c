@@ -431,15 +431,29 @@ static void footer_hint_scan(unsigned y, const char *hint, const char *right) {
     if (right) put_text_scanline((int)LCD_W - (int)strlen(right) * 6 - 8, 158, y, right, COLOR_DIM);
 }
 
+static void format_menu_pos(char out[12], unsigned pos, unsigned total) {
+    char tmp[12];
+    unsigned n = 0;
+    unsigned v = total;
+    do { tmp[n++] = (char)('0' + (v % 10u)); v /= 10u; } while (v && n < 5u);
+    tmp[n++] = '/';
+    v = pos;
+    do { tmp[n++] = (char)('0' + (v % 10u)); v /= 10u; } while (v && n < 11u);
+    for (unsigned i = 0; i < n; i++) out[i] = tmp[n - 1u - i];
+    out[n] = '\0';
+}
+
 void t_embed_ui_render_menu_overlay(const char *title, const char *const *items,
                                     unsigned count, unsigned selected,
                                     const char *hint) {
+    static unsigned overlay_scroll;
     if (!stats.ready || !title || !items || !count) return;
-    if (count > 6u) count = 6u;
     selected %= count;
     if (overlay_cache_valid && overlay_title == title && overlay_items == items &&
         overlay_count == count && overlay_selection == selected && overlay_hint == hint)
         return;
+    bool same_menu = overlay_cache_valid && overlay_title == title &&
+                     overlay_items == items && overlay_count == count;
     overlay_cache_valid = true;
     overlay_title = title;
     overlay_items = items;
@@ -447,23 +461,35 @@ void t_embed_ui_render_menu_overlay(const char *title, const char *const *items,
     overlay_selection = selected;
     overlay_hint = hint;
     prompt_overlay_valid = false;
-    unsigned row_h = count >= 6u ? 17u : (count == 5u ? 19u : 22u);
+    unsigned visible = count > 6u ? 6u : count;
+    if (!same_menu || count <= 6u) overlay_scroll = 0u;
+    if (selected < overlay_scroll) overlay_scroll = selected;
+    if (selected >= overlay_scroll + visible) overlay_scroll = selected - (visible - 1u);
+    if (overlay_scroll + visible > count) overlay_scroll = count - visible;
+    char pos[12];
+    const char *right = NULL;
+    if (count > 6u) {
+        format_menu_pos(pos, selected + 1u, count);
+        right = pos;
+    }
+    unsigned row_h = visible >= 6u ? 17u : (visible == 5u ? 19u : 22u);
     for (unsigned y = 0; y < LCD_H; y++) {
         band_scan(y, 0, LCD_H, 0, (int)LCD_W, COLOR_BG);
         band_scan(y, 0, 24u, 0, (int)LCD_W, COLOR_HEADER);
         if (y == 23u) band_scan(y, 23u, 24u, 0, (int)LCD_W, COLOR_GRID);
         put_text_scanline(8, 8, y, title, COLOR_ACCENT);
-        for (unsigned i = 0; i < count; i++) {
+        for (unsigned i = 0; i < visible; i++) {
+            unsigned item_index = overlay_scroll + i;
             unsigned top = 32u + i * (row_h + 2u);
             unsigned bottom = top + row_h - 1u;
-            bool on = i == selected;
+            bool on = item_index == selected;
             band_scan(y, top, bottom + 1u, 8, (int)LCD_W - 8, on ? COLOR_HEADER : COLOR_BG);
             if (on) band_scan(y, top, bottom + 1u, 8, 11, COLOR_ACCENT);
             frame_scan(y, top, bottom, 8, (int)LCD_W - 9, on ? COLOR_ACCENT : COLOR_GRID);
-            put_text_scanline(18, top + (row_h - 7u) / 2u, y, items[i],
+            put_text_scanline(18, top + (row_h - 7u) / 2u, y, items[item_index],
                               on ? COLOR_ACCENT : COLOR_TEXT);
         }
-        footer_hint_scan(y, hint ? hint : "TURN SELECT - PRESS OPEN", NULL);
+        footer_hint_scan(y, hint ? hint : "TURN SELECT - PRESS OPEN", right);
         record_ui_result(draw_row(y, line));
     }
 }

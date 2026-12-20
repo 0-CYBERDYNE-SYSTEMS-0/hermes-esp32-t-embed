@@ -11,6 +11,7 @@
 #include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 #include "driver/gpio.h"
 #include "driver/usb_serial_jtag.h"
@@ -151,6 +152,82 @@ public:
         wipe(password_copy);
         last_error_ = error;
         return error == ESP_OK;
+    }
+
+    static constexpr size_t kMaxServers = 8;
+    static constexpr size_t kMaxServerNameBytes = 24;
+
+    static void server_key(size_t slot, char (&key)[8]) {
+        std::snprintf(key, sizeof(key), "srv%u", static_cast<unsigned>(slot));
+    }
+
+    bool set_server_slot(size_t slot, std::string_view name, std::string_view url) {
+        if (slot < 1 || slot > kMaxServers || name.empty() ||
+            name.size() > kMaxServerNameBytes || url.empty() || url.size() > 255 ||
+            name.find('\n') != std::string_view::npos ||
+            url.find('\n') != std::string_view::npos) {
+            last_error_ = ESP_ERR_INVALID_ARG;
+            return false;
+        }
+        char key[8];
+        server_key(slot, key);
+        std::string record;
+        record.reserve(name.size() + 1 + url.size());
+        record.append(name);
+        record.push_back('\n');
+        record.append(url);
+        nvs_handle_t handle;
+        esp_err_t error = open(key, NVS_READWRITE, &handle);
+        if (error == ESP_OK) {
+            error = nvs_set_str(handle, key, record.c_str());
+            if (error == ESP_OK) error = nvs_commit(handle);
+            nvs_close(handle);
+        }
+        wipe(record);
+        last_error_ = error;
+        return error == ESP_OK;
+    }
+
+    bool erase_server_slot(size_t slot) {
+        if (slot < 1 || slot > kMaxServers) {
+            last_error_ = ESP_ERR_INVALID_ARG;
+            return false;
+        }
+        char key[8];
+        server_key(slot, key);
+        nvs_handle_t handle;
+        esp_err_t error = open(key, NVS_READWRITE, &handle);
+        if (error == ESP_OK) {
+            error = nvs_erase_key(handle, key);
+            if (error == ESP_ERR_NVS_NOT_FOUND) error = ESP_OK;
+            if (error == ESP_OK) error = nvs_commit(handle);
+            nvs_close(handle);
+        }
+        last_error_ = error;
+        return error == ESP_OK;
+    }
+
+    bool get_server_slot(size_t slot, std::string &name, std::string &url) {
+        name.clear();
+        url.clear();
+        if (slot < 1 || slot > kMaxServers) {
+            last_error_ = ESP_ERR_INVALID_ARG;
+            return false;
+        }
+        char key[8];
+        server_key(slot, key);
+        auto record = get(key);
+        if (!record) return false;
+        size_t sep = record->find('\n');
+        if (sep == std::string::npos || sep == 0 || sep > kMaxServerNameBytes ||
+            sep + 1 >= record->size() || record->size() - sep - 1 > 255) {
+            wipe(*record);
+            return false;
+        }
+        name.assign(*record, 0, sep);
+        url.assign(*record, sep + 1, std::string::npos);
+        wipe(*record);
+        return true;
     }
 
     void erase(std::string_view key) override {
@@ -372,7 +449,29 @@ private:
     bool automatic_ = true;
 };
 
-enum class LocalView : uint8_t { None, ActionMenu, NewSessionConfirm, ReplyAudio, Volume, WifiNetwork, Prompt };
+enum class LocalView : uint8_t { None, ActionMenu, NewSessionConfirm, ReplyAudio, Volume, WifiNetwork, ServerSelect, Prompt };
+
+struct ServerSlot {
+    unsigned slot = 0;
+    std::string name;
+    std::string url;
+    std::string menu_label;
+};
+
+std::string format_server_menu_label(std::string_view name, bool active) {
+    std::string out;
+    out.reserve(name.size() + (active ? 9u : 0u));
+    for (unsigned char ch : name) {
+        if (ch >= 'a' && ch <= 'z') ch = static_cast<unsigned char>(ch - 'a' + 'A');
+        bool ok = (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') ||
+                  ch == ' ' || ch == '-' || ch == '=' || ch == '.' ||
+                  ch == ',' || ch == ':' || ch == '!' || ch == '?' ||
+                  ch == '/' || ch == '%' || ch == '+' || ch == '\'';
+        out.push_back(ok ? static_cast<char>(ch) : ' ');
+    }
+    if (active) out += " - ACTIVE";
+    return out;
+}
 
 struct PromptGuard {
     bool active = false;
@@ -420,6 +519,16 @@ bool valid_server_url(std::string_view url) {
         if (ch <= 0x20u || ch == '"' || ch == '\\') return false;
     }
     return url.size() <= 255;
+}
+
+bool valid_server_name(std::string_view name) {
+    if (name.empty() || name.size() > HermesStorage::kMaxServerNameBytes) return false;
+    bool has_visible = false;
+    for (unsigned char ch : name) {
+        if (ch < 0x20u || ch > 0x7eu || ch == '"' || ch == '\\' || ch == ',') return false;
+        if (ch != ' ') has_visible = true;
+    }
+    return has_visible;
 }
 
 class HermesRunner {
@@ -484,6 +593,7 @@ public:
         };
         load_text_size(app);
         load_voice_reply(app);
+        load_servers(app, true);
         app.begin();
         transport_.set_text_observer(&HermesRunner::observe_text, this);
 
@@ -627,7 +737,8 @@ private:
             local_view_ == LocalView::NewSessionConfirm ||
             local_view_ == LocalView::ReplyAudio ||
             local_view_ == LocalView::Volume ||
-            local_view_ == LocalView::WifiNetwork)
+            local_view_ == LocalView::WifiNetwork ||
+            local_view_ == LocalView::ServerSelect)
             return T_EMBED_INPUT_HERMES_MENU;
         if (local_view_ == LocalView::Prompt && app.screen() == hg::Screen::Prompt)
             return T_EMBED_INPUT_HERMES_PROMPT;
@@ -661,7 +772,8 @@ private:
             local_view_ == LocalView::NewSessionConfirm ||
             local_view_ == LocalView::ReplyAudio ||
             local_view_ == LocalView::Volume ||
-            local_view_ == LocalView::WifiNetwork) {
+            local_view_ == LocalView::WifiNetwork ||
+            local_view_ == LocalView::ServerSelect) {
             handle_menu_input(app, input);
             return;
         }
@@ -752,7 +864,90 @@ private:
     void open_action_menu(const hg::App &app) {
         local_view_ = LocalView::ActionMenu;
         action_menu_online_ = app.online() && app.paired();
-        selection_ = action_menu_online_ ? 5u : 3u;
+        selection_ = action_menu_online_ ? 6u : 4u;
+    }
+
+    void refresh_server_menu_labels() {
+        server_menu_ptrs_.clear();
+        active_server_slot_ = 0u;
+        for (auto &entry : servers_) {
+            bool active = active_server_slot_ == 0u && !active_server_url_.empty() &&
+                          entry.url == active_server_url_;
+            if (active) active_server_slot_ = entry.slot;
+            entry.menu_label = format_server_menu_label(entry.name, active);
+        }
+        for (const auto &entry : servers_) server_menu_ptrs_.push_back(entry.menu_label.c_str());
+        server_menu_ptrs_.push_back("BACK");
+        if (local_view_ == LocalView::ServerSelect) {
+            unsigned max_items = servers_.empty() ? 2u : static_cast<unsigned>(servers_.size() + 1u);
+            if (selection_ >= max_items) selection_ = max_items - 1u;
+        }
+        t_embed_ui_invalidate_overlays();
+    }
+
+    void load_servers(hg::App &app, bool from_storage = false) {
+        for (auto &entry : servers_) wipe(entry.url);
+        servers_.clear();
+        if (from_storage) {
+            auto current = storage_.get("server");
+            if (current) {
+                active_server_url_ = std::move(*current);
+            } else {
+                active_server_url_.clear();
+            }
+            active_server_saved_ = true;
+        }
+        std::string active_name;
+        for (size_t slot = 1; slot <= HermesStorage::kMaxServers; ++slot) {
+            std::string name, url;
+            if (!storage_.get_server_slot(slot, name, url)) continue;
+            ServerSlot entry;
+            entry.slot = static_cast<unsigned>(slot);
+            entry.name = std::move(name);
+            entry.url = std::move(url);
+            if (active_name.empty() && !active_server_url_.empty() &&
+                entry.url == active_server_url_)
+                active_name = entry.name;
+            servers_.push_back(std::move(entry));
+        }
+        refresh_server_menu_labels();
+        app.set_server_label(active_name);
+    }
+
+    bool select_server_slot(hg::App &app, size_t index, bool close_menu = true) {
+        if (index >= servers_.size()) return false;
+        const ServerSlot &target = servers_[index];
+        if (!active_server_url_.empty() && target.url == active_server_url_ &&
+            app.online() && app.paired()) {
+            app.set_server_label(target.name);
+            if (!active_server_saved_) {
+                storage_.set("server", target.url);
+                active_server_saved_ = storage_.last_error() == ESP_OK;
+                if (!active_server_saved_) {
+                    server_notice_ = "SETTING NOT SAVED";
+                    t_embed_ui_invalidate_overlays();
+                    return false;
+                }
+            }
+            server_notice_ = nullptr;
+            if (close_menu) local_view_ = LocalView::None;
+            return true;
+        }
+        storage_.set("server", target.url);
+        bool saved_ok = storage_.last_error() == ESP_OK;
+        active_server_saved_ = saved_ok;
+        active_server_url_ = target.url;
+        audio_.abort();
+        clear_prompt_guard();
+        app.set_server(target.url, target.name);
+        refresh_server_menu_labels();
+        if (saved_ok) {
+            server_notice_ = nullptr;
+            if (close_menu) local_view_ = LocalView::None;
+        } else {
+            server_notice_ = "SETTING NOT SAVED";
+        }
+        return saved_ok;
     }
 
     void load_voice_reply(hg::App &app) {
@@ -807,6 +1002,19 @@ private:
             }
             return;
         }
+        if (local_view_ == LocalView::ServerSelect) {
+            unsigned item_count = servers_.empty() ? 2u : static_cast<unsigned>(servers_.size() + 1u);
+            selection_ = t_embed_menu_move(selection_, input.detents, item_count);
+            if (input.short_click && input.press_context == T_EMBED_INPUT_HERMES_MENU) {
+                if (selection_ + 1u == item_count) {
+                    server_notice_ = nullptr;
+                    open_action_menu(app);
+                } else if (!servers_.empty()) {
+                    (void)select_server_slot(app, selection_, true);
+                }
+            }
+            return;
+        }
         if (local_view_ == LocalView::WifiNetwork) {
             selection_ = t_embed_menu_move(selection_, input.detents, 4u);
             if (input.short_click && input.press_context == T_EMBED_INPUT_HERMES_MENU) {
@@ -856,17 +1064,33 @@ private:
             return;
         }
 
-        size_t count = app.online() && app.paired() ? 6u : 4u;
+        size_t count = app.online() && app.paired() ? 7u : 5u;
         if (input.detents != 0) selection_ = t_embed_menu_move(selection_, input.detents,
                                                                  static_cast<unsigned>(count));
         if (!input.short_click || input.press_context != T_EMBED_INPUT_HERMES_MENU) return;
 
-        if (count == 4u) {
-            if (selection_ == 0u) restart_to_launcher(app);
-            local_view_ = selection_ == 1u ? LocalView::WifiNetwork :
-                          selection_ == 2u ? LocalView::ReplyAudio : LocalView::None;
-            if (local_view_ == LocalView::ReplyAudio) selection_ = 0u;
-            if (local_view_ == LocalView::WifiNetwork) selection_ = 3u;
+        if (count == 5u) {
+            switch (selection_) {
+                case 0:
+                    local_view_ = LocalView::ServerSelect;
+                    server_notice_ = nullptr;
+                    selection_ = servers_.empty() ? 1u : static_cast<unsigned>(servers_.size());
+                    break;
+                case 1:
+                    local_view_ = LocalView::WifiNetwork;
+                    selection_ = 3u;
+                    break;
+                case 2:
+                    local_view_ = LocalView::ReplyAudio;
+                    selection_ = 0u;
+                    break;
+                case 3:
+                    restart_to_launcher(app);
+                    break;
+                default:
+                    local_view_ = LocalView::None;
+                    break;
+            }
             return;
         }
 
@@ -884,14 +1108,19 @@ private:
                 selection_ = 1u;  // No is the safe default.
                 break;
             case 2:
+                local_view_ = LocalView::ServerSelect;
+                server_notice_ = nullptr;
+                selection_ = servers_.empty() ? 1u : static_cast<unsigned>(servers_.size());
+                break;
+            case 3:
                 local_view_ = LocalView::ReplyAudio;
                 selection_ = 0u;
                 break;
-            case 3:
+            case 4:
                 local_view_ = LocalView::WifiNetwork;
                 selection_ = 3u;
                 break;
-            case 4:
+            case 5:
                 restart_to_launcher(app);
                 break;
             default:
@@ -929,14 +1158,26 @@ private:
                 prompt_selection_, outcome);
         } else if (local_view_ == LocalView::ActionMenu) {
             static const char *const active_items[] = {
-                "CANCEL TURN", "NEW CONVERSATION", "REPLY SETTINGS", "WI-FI NETWORK", "HOME", "BACK"};
-            static const char *const offline_items[] = {"HOME", "WI-FI NETWORK", "REPLY SETTINGS", "BACK"};
+                "CANCEL TURN", "NEW CONVERSATION", "HERMES AGENT", "REPLY SETTINGS",
+                "WI-FI NETWORK", "HOME", "BACK"};
+            static const char *const offline_items[] = {
+                "HERMES AGENT", "WI-FI NETWORK", "REPLY SETTINGS", "HOME", "BACK"};
             if (app.online() && app.paired()) {
-                t_embed_ui_render_menu_overlay("HERMES MENU", active_items, 6u,
+                t_embed_ui_render_menu_overlay("HERMES MENU", active_items, 7u,
                     selection_, "TURN SELECT PRESS OPEN");
             } else {
-                t_embed_ui_render_menu_overlay("HERMES", offline_items, 4u,
-                    selection_ % 4u, "TURN SELECT PRESS OPEN");
+                t_embed_ui_render_menu_overlay("HERMES", offline_items, 5u,
+                    selection_ % 5u, "TURN SELECT PRESS OPEN");
+            }
+        } else if (local_view_ == LocalView::ServerSelect) {
+            if (servers_.empty()) {
+                static const char *const empty_items[] = {"USE USB: SERVER 1-8", "BACK"};
+                t_embed_ui_render_menu_overlay("HERMES AGENT", empty_items, 2u,
+                    selection_, server_notice_ ? server_notice_ : "CONFIGURE OVER USB");
+            } else {
+                t_embed_ui_render_menu_overlay("HERMES AGENT", server_menu_ptrs_.data(),
+                    static_cast<unsigned>(server_menu_ptrs_.size()), selection_,
+                    server_notice_ ? server_notice_ : "TURN SELECT PRESS SWITCH");
             }
         } else if (local_view_ == LocalView::ReplyAudio) {
             static const char *const items[2][3][4] = {
@@ -1021,6 +1262,28 @@ private:
                valid_server_url(url);
     }
 
+    static bool parse_server_slot_set(std::string_view line, size_t &slot,
+                                      std::string &name, std::string &url) {
+        size_t cursor = 6;
+        while (cursor < line.size() && (line[cursor] == ' ' || line[cursor] == '\t')) cursor++;
+        if (cursor >= line.size() || line[cursor] < '1' || line[cursor] > '8') return false;
+        slot = static_cast<size_t>(line[cursor++] - '0');
+        if (cursor >= line.size() || (line[cursor] != ' ' && line[cursor] != '\t')) return false;
+        return parse_quoted(line, cursor, HermesStorage::kMaxServerNameBytes, name) &&
+               valid_server_name(name) &&
+               parse_quoted(line, cursor, 255, url) && cursor == line.size() &&
+               valid_server_url(url);
+    }
+
+    static bool parse_server_slot_index(std::string_view line, size_t prefix_len, size_t &slot) {
+        size_t cursor = prefix_len;
+        while (cursor < line.size() && (line[cursor] == ' ' || line[cursor] == '\t')) cursor++;
+        if (cursor >= line.size() || line[cursor] < '1' || line[cursor] > '8') return false;
+        slot = static_cast<size_t>(line[cursor++] - '0');
+        while (cursor < line.size() && (line[cursor] == ' ' || line[cursor] == '\t')) cursor++;
+        return cursor == line.size();
+    }
+
     bool init_usb() {
         if (usb_serial_jtag_is_driver_installed()) return true;
         usb_serial_jtag_driver_config_t config = USB_SERIAL_JTAG_DRIVER_CONFIG_DEFAULT();
@@ -1069,18 +1332,32 @@ private:
 
     bool process_usb_line(hg::App &app, std::string_view line) {
         if (line == "HELP") {
-            write_usb("Commands: WIFI \"ssid\" \"password\" | WIFI2 \"ssid\" \"password\" | SERVER \"ws[s]://host/path\" | STATUS | DIAG");
+            write_usb("Commands: WIFI \"ssid\" \"password\" | WIFI2 \"ssid\" \"password\" | SERVER \"ws[s]://host/path\" | SERVER <1-8> \"name\" \"ws[s]://host/path\" | SERVERUSE <1-8> | SERVERDEL <1-8> | SERVERS | STATUS | DIAG");
+        } else if (line == "SERVERS") {
+            std::string out = "OK SERVERS COUNT=" + std::to_string(servers_.size()) +
+                              " ACTIVE=" + std::to_string(active_server_slot_);
+            if (!servers_.empty()) {
+                out += " SLOTS=";
+                for (size_t i = 0; i < servers_.size(); ++i) {
+                    if (i != 0) out.push_back(',');
+                    out += std::to_string(servers_[i].slot);
+                    out.push_back(':');
+                    out += servers_[i].name;
+                }
+            }
+            write_usb(out);
         } else if (line == "STATUS") {
             bool wifi_configured = configured("wifi_ssid");
             bool fallback_configured = configured("wifi2_ssid");
             bool server_configured = configured("server");
-            char result[256];
+            char result[300];
             std::snprintf(result, sizeof(result),
-                "OK STATUS WIFI_CONFIGURED=%s WIFI2_CONFIGURED=%s WIFI_PROFILE=%s WIFI_MODE=%s SERVER_CONFIGURED=%s WIFI=%s HERMES=%s PAIRED=%s MIC=%s SPEAKER=%s NVS=%s",
+                "OK STATUS WIFI_CONFIGURED=%s WIFI2_CONFIGURED=%s WIFI_PROFILE=%s WIFI_MODE=%s SERVER_CONFIGURED=%s SERVERS=%u ACTIVE_SERVER=%u WIFI=%s HERMES=%s PAIRED=%s MIC=%s SPEAKER=%s NVS=%s",
                 wifi_configured ? "YES" : "NO", fallback_configured ? "YES" : "NO",
                 wifi_ && wifi_->using_fallback() ? "FALLBACK" : "PRIMARY",
                 wifi_ && !wifi_->automatic() ? "MANUAL" : "AUTO",
                 server_configured ? "YES" : "NO",
+                static_cast<unsigned>(servers_.size()), active_server_slot_,
                 wifi_up_ ? "UP" : "DOWN", hg::screen_name(app.screen()),
                 app.paired() ? "YES" : "NO",
                 audio_.microphone_status() == ESP_OK ? "READY" : "ERROR",
@@ -1126,7 +1403,87 @@ private:
             }
             write_usb(fallback ? "OK WIFI2 SAVED; RESTARTING" : "OK WIFI SAVED; RESTARTING");
             return true;
+        } else if (has_prefix(line, "SERVERUSE ")) {
+            size_t slot = 0;
+            if (!parse_server_slot_index(line, 9, slot)) {
+                write_usb("ERR SERVERUSE SYNTAX; USE SERVERUSE <1-8>");
+                return false;
+            }
+            if (!nvs_ready_) {
+                write_usb("ERR NVS UNAVAILABLE; SETTINGS WERE NOT ERASED");
+                return false;
+            }
+            size_t index = servers_.size();
+            for (size_t i = 0; i < servers_.size(); ++i) {
+                if (servers_[i].slot == slot) { index = i; break; }
+            }
+            if (index == servers_.size()) {
+                write_usb("ERR SERVER SLOT EMPTY");
+                return false;
+            }
+            bool saved = select_server_slot(app, index, false);
+            if (!saved) {
+                write_usb("ERR SERVER SAVE FAILED");
+                return false;
+            }
+            char reply[40];
+            std::snprintf(reply, sizeof(reply), "OK SERVER %u SELECTED", static_cast<unsigned>(slot));
+            write_usb(reply);
+            return false;
+        } else if (has_prefix(line, "SERVERDEL ")) {
+            size_t slot = 0;
+            if (!parse_server_slot_index(line, 9, slot)) {
+                write_usb("ERR SERVERDEL SYNTAX; USE SERVERDEL <1-8>");
+                return false;
+            }
+            if (!nvs_ready_) {
+                write_usb("ERR NVS UNAVAILABLE; SETTINGS WERE NOT ERASED");
+                return false;
+            }
+            if (!storage_.erase_server_slot(slot)) {
+                write_usb("ERR SERVER DELETE FAILED");
+                return false;
+            }
+            load_servers(app);
+            char reply[40];
+            std::snprintf(reply, sizeof(reply), "OK SERVER %u DELETED", static_cast<unsigned>(slot));
+            write_usb(reply);
+            return false;
         } else if (has_prefix(line, "SERVER ")) {
+            size_t first = 6;
+            while (first < line.size() && (line[first] == ' ' || line[first] == '\t')) first++;
+            if (first < line.size() && line[first] != '"') {
+                size_t slot = 0;
+                std::string name, url;
+                if (!parse_server_slot_set(line, slot, name, url)) {
+                    wipe(url);
+                    write_usb("ERR SERVER SLOT SYNTAX; USE SERVER <1-8> \"name\" \"ws[s]://host/path\"");
+                    return false;
+                }
+                if (!nvs_ready_) {
+                    wipe(url);
+                    write_usb("ERR NVS UNAVAILABLE; SETTINGS WERE NOT ERASED");
+                    return false;
+                }
+                for (const auto &entry : servers_) {
+                    if (entry.slot != slot && entry.url == url) {
+                        wipe(url);
+                        write_usb("ERR SERVER URL ALREADY IN ANOTHER SLOT");
+                        return false;
+                    }
+                }
+                bool saved = storage_.set_server_slot(slot, name, url);
+                wipe(url);
+                if (!saved) {
+                    write_usb("ERR SERVER SAVE FAILED");
+                    return false;
+                }
+                load_servers(app);
+                char reply[40];
+                std::snprintf(reply, sizeof(reply), "OK SERVER %u SAVED", static_cast<unsigned>(slot));
+                write_usb(reply);
+                return false;
+            }
             std::string url;
             if (!parse_server(line, url)) {
                 wipe(url);
@@ -1155,7 +1512,7 @@ private:
     bool configured(std::string_view key) {
         auto value = storage_.get(key);
         bool result = value && !value->empty();
-        if (value && key == "wifi_pass") wipe(*value);
+        if (value && (key == "wifi_pass" || key == "wifi2_pass" || key == "server")) wipe(*value);
         return result;
     }
 
@@ -1202,6 +1559,12 @@ private:
     PromptGuard prompt_;
     LocalView local_view_ = LocalView::None;
     const char *reply_audio_notice_ = nullptr;
+    const char *server_notice_ = nullptr;
+    std::vector<ServerSlot> servers_;
+    std::vector<const char *> server_menu_ptrs_;
+    std::string active_server_url_;
+    unsigned active_server_slot_ = 0;
+    bool active_server_saved_ = true;
     std::string view_prompt_id_;
     unsigned prompt_scroll_ = 0;
     unsigned prompt_selection_ = 0;

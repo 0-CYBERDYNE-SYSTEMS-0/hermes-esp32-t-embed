@@ -1,0 +1,313 @@
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+CORE = ROOT / "platform/hermes_core"
+SOURCE = ROOT / "main/targets/esp32s3/t_embed_hermes.cpp"
+
+
+@unittest.skipUnless(shutil.which("c++"), "Host C++ compiler unavailable")
+class TEmbedHermesServers(unittest.TestCase):
+    def test_multi_server_storage_parsers_menu_and_live_switch(self):
+        source = SOURCE.read_text()
+        storage = source[source.index("class HermesStorage "):source.index("class HermesDisplay ")]
+        views = source[source.index("enum class LocalView "):source.index("bool parse_quoted(")]
+        helpers = source[source.index("bool parse_quoted("):source.index("class HermesRunner {")]
+        menus = source[source.index("    void open_action_menu("):source.index("    void send_scroll(")]
+        sync = source[source.index("    void synchronize_view("):source.index("    uint32_t input_hold_ms(")]
+        render = source[source.index("    void render_local_view("):source.index("    void pump_microphone(")]
+        parsers = source[source.index("    static bool parse_server("):source.index("    bool init_usb(")]
+        ui = (ROOT / "main/targets/esp32s3/t_embed_ui.h").read_text()
+        inputs = ui[ui.index("typedef enum {"):ui.index("/* The standard T-Embed")]
+        gesture = (ROOT / "main/targets/esp32s3/t_embed_gesture.c").read_text()
+        move = gesture[gesture.index("unsigned t_embed_menu_move("):]
+
+        harness = r'''
+#define HERMES_BOARD_TEST
+#include "hermes_text_mode.cpp"
+#include <cstring>
+#include <memory>
+using esp_err_t = int;
+using nvs_handle_t = int;
+using nvs_open_mode_t = int;
+constexpr int ESP_OK = 0, ESP_ERR_INVALID_STATE = 1, ESP_ERR_NVS_NOT_FOUND = 2;
+constexpr int ESP_ERR_INVALID_SIZE = 3, ESP_ERR_NVS_INVALID_NAME = 4, ESP_ERR_INVALID_ARG = 5;
+constexpr int NVS_READONLY = 0, NVS_READWRITE = 1;
+constexpr int64_t kNoExpiry = 0;
+#define ESP_LOGE(...) do {} while (0)
+std::map<std::string, std::string> saved, pending;
+int init_error = 0, read_error = 0, write_error = 0, commit_error = 0, open_error = 0;
+void wipe(std::string& value) { std::fill(value.begin(), value.end(), 0); value.clear(); }
+int nvs_flash_init() { return init_error; }
+int nvs_open(const char* name, int, int* handle) {
+    assert(std::string(name) == "hgadget"); *handle = 1; return open_error;
+}
+int nvs_get_str(int, const char* key, char* value, size_t* size) {
+    if (read_error) return read_error;
+    auto it = saved.find(key);
+    if (it == saved.end()) return ESP_ERR_NVS_NOT_FOUND;
+    *size = it->second.size() + 1;
+    if (value) std::memcpy(value, it->second.c_str(), *size);
+    return ESP_OK;
+}
+int nvs_set_str(int, const char* key, const char* value) {
+    if (write_error) return write_error;
+    // Match ESP-IDF NVS immediate write semantics (only fail on write_error).
+    saved[key] = value; return ESP_OK;
+}
+int nvs_commit(int) {
+    if (commit_error) return commit_error;
+    return ESP_OK;
+}
+void nvs_close(int) {}
+int nvs_erase_key(int, const char* key) {
+    auto it = saved.find(key);
+    if (it == saved.end()) return ESP_ERR_NVS_NOT_FOUND;
+    saved.erase(it);
+    return ESP_OK;
+}
+std::string drawn_title, drawn_hint;
+std::vector<std::string> drawn_items;
+unsigned drawn_selection = 0;
+unsigned invalidations = 0;
+void t_embed_ui_invalidate_overlays() { ++invalidations; }
+void t_embed_ui_set_frame_flush_suppressed(bool) {}
+void t_embed_ui_flush_framebuffer(const uint16_t*, unsigned, unsigned) {}
+void t_embed_ui_render_prompt_overlay(const char*, const char*, unsigned, bool, unsigned, unsigned) {}
+void t_embed_ui_render_menu_overlay(const char* title, const char* const* items,
+                                    unsigned count, unsigned selection, const char* hint) {
+    assert(count > 0 && selection < count);
+    drawn_title = title; drawn_hint = hint; drawn_selection = selection;
+    drawn_items.assign(items, items + count);
+}
+struct FakeWifi {
+    bool choose_network(unsigned, bool, uint32_t) { return true; }
+    bool fallback_configured() const { return true; }
+    bool automatic() const { return true; }
+    bool using_fallback() const { return false; }
+};
+struct FakeDisplay {
+    bool ready() const { return false; }
+    uint16_t* framebuffer() { return nullptr; }
+};
+struct TrackingTransport final : FakeHal {
+    std::vector<std::string> connected_urls;
+    unsigned closes = 0;
+    void connect(const std::string& url, const std::string&) override {
+        connected_urls.push_back(url);
+    }
+    void close() override { ++closes; }
+};
+'''
+        board = r'''
+class Board {
+public:
+    HermesStorage storage_;
+    FakeHal audio_, system_;
+    FakeDisplay display_;
+    std::unique_ptr<FakeWifi> wifi_ = std::make_unique<FakeWifi>();
+    LocalView local_view_ = LocalView::None;
+    const char* reply_audio_notice_ = nullptr;
+    const char* server_notice_ = nullptr;
+    std::vector<ServerSlot> servers_;
+    std::vector<const char*> server_menu_ptrs_;
+    std::string active_server_url_;
+    unsigned active_server_slot_ = 0;
+    bool active_server_saved_ = true;
+    PromptGuard prompt_;
+    std::string view_prompt_id_;
+    unsigned selection_ = 0, volume_draft_ = 70, prompt_scroll_ = 0, prompt_selection_ = 0;
+    bool action_menu_online_ = false, wifi_up_ = false, display_suppressed_ = false;
+    bool answer_view_ = false, prompt_arming_notice_ = false;
+    char volume_label_[24]{};
+    void clear_prompt_guard() { prompt_.active = false; }
+    void restart_to_launcher(hg::App&) { assert(false && "must not accidentally select Home"); }
+'''
+        checks = r'''
+};
+int main() {
+    // Parser validation for legacy SERVER, slot set, use and delete.
+    std::string name, url;
+    size_t slot = 0;
+    assert(Board::parse_server(R"(SERVER "wss://host-a.example/gadget")", url));
+    assert(url == "wss://host-a.example/gadget");
+    assert(Board::parse_server_slot_set(R"(SERVER 1 "Host Alpha" "wss://host-a.example/gadget")", slot, name, url));
+    assert(slot == 1 && name == "Host Alpha" && url == "wss://host-a.example/gadget");
+    assert(Board::parse_server_slot_set(R"(SERVER 8 "Node-8" "ws://192.0.2.8:8765/gadget")", slot, name, url));
+    assert(slot == 8 && name == "Node-8");
+    assert(!Board::parse_server_slot_set(R"(SERVER 0 "Bad" "wss://host-a.example/gadget")", slot, name, url));
+    assert(!Board::parse_server_slot_set(R"(SERVER 9 "Bad" "wss://host-a.example/gadget")", slot, name, url));
+    assert(!Board::parse_server_slot_set(R"(SERVER 1 "" "wss://host-a.example/gadget")", slot, name, url));
+    assert(!Board::parse_server_slot_set(R"(SERVER 1 "   " "wss://host-a.example/gadget")", slot, name, url));
+    assert(!Board::parse_server_slot_set(R"(SERVER 1 "Bad,Comma" "wss://host-a.example/gadget")", slot, name, url));
+    assert(!Board::parse_server_slot_set(R"(SERVER 1 "TooLongServerNameExceed24" "wss://host-a.example/gadget")", slot, name, url));
+    assert(!Board::parse_server_slot_set(R"(SERVER 1 "Host" "http://not-ws.example/gadget")", slot, name, url));
+    assert(!Board::parse_server_slot_set(R"(SERVER 1 "Host" "wss://host-a.example/gadget" extra)", slot, name, url));
+    assert(Board::parse_server_slot_index("SERVERUSE 6", 9, slot) && slot == 6);
+    assert(Board::parse_server_slot_index("SERVERDEL 3  ", 9, slot) && slot == 3);
+    assert(!Board::parse_server_slot_index("SERVERUSE 0", 9, slot));
+    assert(!Board::parse_server_slot_index("SERVERUSE 9", 9, slot));
+    assert(!Board::parse_server_slot_index("SERVERUSE 1 extra", 9, slot));
+
+    // Menu label formatting sanitizes lowercase and unsupported glyphs cleanly.
+    assert(format_server_menu_label("Host Alpha", true) == "HOST ALPHA - ACTIVE");
+    assert(format_server_menu_label("Node (2)", false) == "NODE  2 ");
+
+    // Storage round-trip preserves Wi-Fi credentials and device_key.
+    Board b;
+    assert(b.storage_.initialize());
+    b.storage_.set("wifi_ssid", "home-net");
+    b.storage_.set("device_key", "existing-device-key");
+    b.storage_.set("server", "wss://host-1.example/gadget");
+    assert(b.storage_.set_server_slot(1, "Host One", "wss://host-1.example/gadget"));
+    assert(b.storage_.set_server_slot(2, "Host Two", "wss://host-2.example:8443/gadget"));
+    assert(b.storage_.set_server_slot(3, "Host Three", "wss://host-3.example:10000/gadget"));
+    assert(b.storage_.set_server_slot(4, "Host Four", "wss://host-4.example:8443/gadget"));
+    assert(b.storage_.set_server_slot(5, "Host Five", "wss://host-5.example:8443/gadget"));
+    assert(b.storage_.set_server_slot(6, "Host Six", "wss://host-6.example:8443/gadget"));
+    assert(!b.storage_.set_server_slot(0, "Bad", "wss://host-0.example/gadget"));
+    assert(!b.storage_.set_server_slot(9, "Bad", "wss://host-9.example/gadget"));
+    assert(!b.storage_.set_server_slot(1, "Bad\nName", "wss://host-1.example/gadget"));
+    assert(b.storage_.get("wifi_ssid") == "home-net");
+    assert(b.storage_.get("device_key") == "existing-device-key");
+
+    // Atomic slot overwrite: a failed write leaves the previous name/URL pair completely intact.
+    write_error = ESP_ERR_INVALID_STATE;
+    assert(!b.storage_.set_server_slot(2, "New Name", "wss://new-host.example/gadget"));
+    write_error = 0;
+    assert(b.storage_.get_server_slot(2, name, url));
+    assert(name == "Host Two" && url == "wss://host-2.example:8443/gadget");
+
+    // Duplicate URLs (if ever present in storage) highlight at most one active entry.
+    assert(b.storage_.set_server_slot(8, "Host One Copy", "wss://host-1.example/gadget"));
+    Rig dup;
+    b.load_servers(dup.app, true);
+    assert(b.active_server_slot_ == 1);
+    assert(b.servers_[0].menu_label == "HOST ONE - ACTIVE");
+    assert(b.servers_.back().menu_label == "HOST ONE COPY");
+    assert(b.storage_.erase_server_slot(8));
+
+    // Live switching updates NVS, clears previous reply/pairing state, updates top-bar title,
+    // and keeps the device identity name sent in hello unchanged.
+    TrackingTransport transport;
+    hg::Hal hal = transport.hal();
+    hal.storage = &b.storage_;
+    hg::DeviceProfile profile;
+    profile.default_name = "T-Embed";
+    profile.has_scroll_buttons = true;
+    hg::App app(hal, profile);
+    b.load_servers(app, true);
+    assert(b.servers_.size() == 6 && b.active_server_slot_ == 1);
+    app.begin();
+    assert(app.model().title == "Host One");
+    app.on_network(true);
+    transport.clock += 1000;
+    app.tick();
+    assert(transport.connected_urls.size() == 1 &&
+           transport.connected_urls.back() == "wss://host-1.example/gadget");
+    app.on_transport_open();
+    // Verify hello still reports the device name, not the server label.
+    assert(!transport.sent.empty() && transport.sent.back()["type"].as_string() == "hello");
+    assert(transport.sent.back()["name"].as_string() == "T-Embed");
+    app.on_transport_text(R"({"type":"welcome","paired":true,"heartbeat_s":20})");
+    app.on_transport_text(R"({"type":"reply","text":"Reply from Host One","turn":"t1"})");
+    app.on_transport_text(R"({"type":"turn.end","turn":"t1","outcome":"success"})");
+    assert(app.online() && app.paired() && app.model().body == "Reply from Host One");
+
+    // Open online menu -> HERMES AGENT -> defaults to BACK -> rotate to Host Six -> click.
+    t_embed_input_event_t click{};
+    click.short_click = true;
+    click.press_context = T_EMBED_INPUT_HERMES_MENU;
+    b.open_action_menu(app);
+    assert(b.selection_ == 6);
+    b.selection_ = 2;  // HERMES AGENT
+    b.handle_menu_input(app, click);
+    assert(b.local_view_ == LocalView::ServerSelect && b.selection_ == 6);  // BACK default
+    b.render_local_view(app);
+    assert(drawn_title == "HERMES AGENT" && drawn_items.size() == 7);
+    assert(drawn_items[0] == "HOST ONE - ACTIVE" && drawn_items[5] == "HOST SIX" && drawn_items[6] == "BACK");
+
+    b.selection_ = 5;  // Host Six
+    b.handle_menu_input(app, click);
+    assert(b.local_view_ == LocalView::None);
+    assert(saved["server"] == "wss://host-6.example:8443/gadget");
+    assert(b.active_server_slot_ == 6);
+    assert(!app.online() && !app.paired());
+    assert(app.model().body.empty());
+    assert(app.model().title == "Host Six");
+    assert(transport.closes == 1);
+    app.tick();
+    assert(transport.connected_urls.size() == 2 &&
+           transport.connected_urls.back() == "wss://host-6.example:8443/gadget");
+
+    // Offline menu also offers HERMES AGENT at index 0 so a dead host can be switched away from.
+    b.open_action_menu(app);
+    assert(b.selection_ == 4);
+    b.render_local_view(app);
+    assert(drawn_items.size() == 5 && drawn_items[0] == "HERMES AGENT" && drawn_items[4] == "BACK");
+    b.selection_ = 0;
+    b.handle_menu_input(app, click);
+    assert(b.local_view_ == LocalView::ServerSelect && b.selection_ == 6);
+    b.render_local_view(app);
+    assert(drawn_items[5] == "HOST SIX - ACTIVE" && drawn_items[0] == "HOST ONE");
+
+    // NVS save error keeps menu open with notice while still switching live for the session.
+    write_error = ESP_ERR_INVALID_STATE;
+    b.selection_ = 1;  // Host Two
+    b.handle_menu_input(app, click);
+    assert(b.local_view_ == LocalView::ServerSelect);
+    b.render_local_view(app);
+    assert(drawn_hint == "SETTING NOT SAVED" && drawn_items[1] == "HOST TWO - ACTIVE");
+    assert(app.model().title == "Host Two");
+    assert(saved["server"] == "wss://host-6.example:8443/gadget");
+    write_error = 0;
+
+    // Reloading slots after an unsaved switch must preserve the live host (Host Two),
+    // and reselecting Host Two once online retries the NVS save without dropping the link.
+    app.tick();
+    assert(transport.connected_urls.back() == "wss://host-2.example:8443/gadget");
+    app.on_transport_open();
+    app.on_transport_text(R"({"type":"welcome","paired":true,"heartbeat_s":20})");
+    assert(b.storage_.set_server_slot(7, "Host Seven", "wss://host-7.example/gadget"));
+    b.load_servers(app);
+    assert(b.active_server_slot_ == 2 && app.model().title == "Host Two");
+    const unsigned closes_before = transport.closes;
+    b.selection_ = 1;  // reselect Host Two to retry failed save
+    b.handle_menu_input(app, click);
+    assert(b.local_view_ == LocalView::None);
+    assert(saved["server"] == "wss://host-2.example:8443/gadget");
+    assert(transport.closes == closes_before);
+    assert(b.storage_.erase_server_slot(7));
+
+    // Text-only mode combines cleanly with active server label.
+    app.set_voice_replies_enabled(false);
+    assert(app.model().title == "TEXT | Host Two");
+
+    // Deleting all slots returns to the empty placeholder view and clears title override.
+    b.local_view_ = LocalView::ServerSelect;
+    for (size_t i = 1; i <= 6; ++i) assert(b.storage_.erase_server_slot(i));
+    b.load_servers(app);
+    assert(b.servers_.empty() && b.active_server_slot_ == 0);
+    assert(app.model().title == "TEXT | T-Embed");
+    b.render_local_view(app);
+    assert(drawn_items.size() == 2 && drawn_items[0] == "USE USB: SERVER 1-8" && drawn_items[1] == "BACK");
+}
+'''
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "servers.cpp"
+            path.write_text(harness + storage + views + helpers + inputs + move + board +
+                            menus + sync + render + parsers + checks)
+            exe = Path(tmp) / "servers"
+            subprocess.run([
+                "c++", "-std=c++17", "-Wall", "-Wextra", "-Werror",
+                "-I", str(CORE / "include"), "-I", str(ROOT / "tests"), str(path),
+                *map(str, sorted((CORE / "src").glob("*.cpp"))), "-o", str(exe),
+            ], check=True)
+            subprocess.run([str(exe)], check=True)
+
+
+if __name__ == "__main__":
+    unittest.main()

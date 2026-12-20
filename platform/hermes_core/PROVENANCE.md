@@ -16,3 +16,8 @@ paging or hiding replies. Text still uses the upstream wrapping and renderer.
 
 A device-side reading text size (`App::set_text_size`, `Ui::set_text_size`, 1-3x) scales body and
 detail text only; the bars, header and hero screens keep their size. Default behaviour is unchanged.
+
+Device-side live gateway switching (`App::set_server`, `App::set_server_label`) resets
+previous-host session/pairing state before reconnecting and optionally shows the active host label
+in the top title bar without altering the device name sent in `hello`. Default behaviour is
+unchanged when no label is set.

@@ -95,6 +95,44 @@ void App::set_text_size(int size) {
   update_model();
 }
 
+void App::set_server_label(std::string_view label) {
+  server_label_ = std::string(label);
+  update_model();
+}
+
+void App::set_server(std::string_view url, std::string_view label) {
+  server_url_ = std::string(url);
+  server_label_ = std::string(label);
+  fatal_.clear();
+  paired_ = false;
+  pairing_code_.clear();
+  pairing_command_.clear();
+  reply_.clear();
+  user_echo_.clear();
+  status_.clear();
+  active_turn_.clear();
+  turn_done_ = false;
+  reply_final_ = false;
+  reply_until_ = 0;
+  scroll_ = -1;
+  notice_.clear();
+  notice_until_ = 0;
+  hint_flash_.clear();
+  hint_flash_until_ = 0;
+  attempts_ = 0;
+  if (phase_ != Phase::Boot && phase_ != Phase::NoNetwork) {
+    hal_.transport->close();
+    drop_session("switched server");
+  }
+  last_close_.clear();
+  backoff_ = 0;
+  if (phase_ != Phase::Boot) {
+    reconnect_pending_ = network_up_;
+    reconnect_at_ = now();
+  }
+  update_model();
+}
+
 void App::log(LogLevel level, std::string_view msg) {
   if (hal_.system) hal_.system->log(level, msg);
 }
@@ -1279,7 +1317,8 @@ void App::tick() {
 
 void App::update_model() {
   UiModel& m = model_;
-  m.title = voice_replies_enabled_ ? name_ : "TEXT | " + name_;
+  const std::string& title_name = server_label_.empty() ? name_ : server_label_;
+  m.title = voice_replies_enabled_ ? title_name : "TEXT | " + title_name;
   m.code.clear();
   m.detail.clear();
   m.body.clear();

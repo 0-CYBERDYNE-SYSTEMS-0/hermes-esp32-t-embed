@@ -74,6 +74,11 @@ class App {
   // Local reading-text size, 1 (normal) to 3 (extra large). May be set before begin().
   void set_text_size(int size);
   int text_size() const { return text_size_; }
+  // Switch active gateway URL live, resetting previous-host session state.
+  void set_server(std::string_view url, std::string_view label = {});
+  // Optional display label for the active gateway in the top title bar.
+  void set_server_label(std::string_view label);
+  const std::string& server_label() const { return server_label_; }
 
   // --- events from the port -------------------------------------------------
   void on_network(bool up, std::string_view detail = {});
@@ -207,6 +212,7 @@ class App {
   std::string device_id_;
   std::string name_;
   std::string server_url_;
+  std::string server_label_;
   std::string access_token_;
   TalkMode talk_mode_ = TalkMode::Hold;
   uint8_t volume_ = 70;
