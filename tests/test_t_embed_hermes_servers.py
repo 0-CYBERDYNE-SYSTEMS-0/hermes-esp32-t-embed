@@ -842,6 +842,19 @@ int main() {
     write_error = 0;
     assert(app_sloterr.identity_ephemeral());
     assert(app_sloterr.console("set token leaked-tok") == "@error no storage");
+
+    // Regression 14: clear_persisted_server_if only clears `server` when it matches the retired
+    // URL (preserving another gateway's saved URL after an unsaved live switch) and fails on read error.
+    saved.clear();
+    saved["server"] = "wss://saved-a.example/gadget";
+    assert(b_ret.storage_.clear_persisted_server_if("wss://unsaved-b.example/gadget"));
+    assert(saved["server"] == "wss://saved-a.example/gadget");
+    read_error = ESP_ERR_INVALID_STATE;
+    assert(!b_ret.storage_.clear_persisted_server_if("wss://saved-a.example/gadget"));
+    read_error = 0;
+    assert(saved["server"] == "wss://saved-a.example/gadget");
+    assert(b_ret.storage_.clear_persisted_server_if("wss://saved-a.example/gadget"));
+    assert(saved.find("server") == saved.end());
 }
 '''
         with tempfile.TemporaryDirectory() as tmp:

@@ -267,6 +267,17 @@ public:
         return last_error_ == ESP_OK;
     }
 
+    bool clear_persisted_server_if(std::string_view retired_url) {
+        if (retired_url.empty()) return true;
+        auto persisted = get("server");
+        if (!persisted && read_failed()) return false;
+        bool matches = persisted && *persisted == retired_url;
+        if (persisted) wipe(*persisted);
+        if (!matches) return true;
+        erase("server");
+        return last_error_ == ESP_OK;
+    }
+
     bool save_single_server(std::string_view url) {
         auto previous = get("server");
         if (!previous && read_failed()) return false;
@@ -1894,21 +1905,30 @@ private:
                 write_usb("ERR NVS UNAVAILABLE; SETTINGS WERE NOT ERASED");
                 return false;
             }
-            bool deleting_active = (slot == active_server_slot_);
+            std::string old_name, old_url;
+            bool had_old = storage_.get_server_slot(slot, old_name, old_url);
+            if (!had_old) {
+                for (const auto &entry : servers_) {
+                    if (entry.slot == slot) {
+                        old_url = entry.url;
+                        had_old = true;
+                        break;
+                    }
+                }
+            }
             if (!storage_.erase_server_slot(slot)) {
+                wipe(old_url);
                 write_usb("ERR SERVER DELETE FAILED");
                 return false;
             }
-            if (deleting_active) {
-                storage_.erase("server");
-                wipe(active_server_url_);
-                if (storage_.last_error() != ESP_OK) {
-                    load_servers(app);
-                    write_usb("ERR SERVER DELETE FAILED");
-                    return false;
-                }
-            }
+            bool cleared_ok = !had_old || storage_.clear_persisted_server_if(old_url);
+            if (had_old && active_server_url_ == old_url) wipe(active_server_url_);
+            wipe(old_url);
             load_servers(app);
+            if (!cleared_ok) {
+                write_usb("ERR SERVER DELETE FAILED");
+                return false;
+            }
             char reply[40];
             std::snprintf(reply, sizeof(reply), "OK SERVER %u DELETED", static_cast<unsigned>(slot));
             write_usb(reply);
@@ -1936,17 +1956,33 @@ private:
                         return false;
                     }
                 }
+                std::string old_name, old_url;
+                bool had_old = storage_.get_server_slot(slot, old_name, old_url);
+                if (!had_old && storage_.read_failed()) {
+                    wipe(old_url);
+                    wipe(url);
+                    write_usb("ERR SERVER SAVE FAILED");
+                    return false;
+                }
                 if (auto persisted = storage_.get("server"); persisted && !persisted->empty()) {
                     (void)storage_.ensure_legacy_bound(*persisted);
                     wipe(*persisted);
                 }
                 bool saved = storage_.set_server_slot(slot, name, url);
+                bool url_replaced = saved && had_old && old_url != url;
+                bool cleared_ok = !url_replaced || storage_.clear_persisted_server_if(old_url);
+                if (url_replaced && active_server_url_ == old_url) wipe(active_server_url_);
+                wipe(old_url);
                 wipe(url);
                 if (!saved) {
                     write_usb("ERR SERVER SAVE FAILED");
                     return false;
                 }
                 load_servers(app);
+                if (!cleared_ok) {
+                    write_usb("ERR SERVER SAVE FAILED");
+                    return false;
+                }
                 char reply[40];
                 std::snprintf(reply, sizeof(reply), "OK SERVER %u SAVED", static_cast<unsigned>(slot));
                 write_usb(reply);
