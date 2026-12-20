@@ -252,32 +252,32 @@ public:
         return last_error_ == ESP_OK;
     }
 
-    bool bind_legacy_identity(std::string_view url) {
-        if (url.empty() || url.size() > 255) return true;
+    enum class LegacyBind : uint8_t { Matches, Mismatch, StorageError };
+
+    LegacyBind bind_legacy_identity(std::string_view url) {
+        if (url.empty() || url.size() > 255) return LegacyBind::Matches;
         auto legacy_key = get("device_key");
-        if (!legacy_key && last_error_ != ESP_OK && last_error_ != ESP_ERR_NVS_NOT_FOUND)
-            return false;
+        if (!legacy_key && read_failed()) return LegacyBind::StorageError;
         auto legacy_tok = get("token");
-        if (!legacy_tok && last_error_ != ESP_OK && last_error_ != ESP_ERR_NVS_NOT_FOUND) {
+        if (!legacy_tok && read_failed()) {
             if (legacy_key) wipe(*legacy_key);
-            return false;
+            return LegacyBind::StorageError;
         }
         bool has_legacy = (legacy_key && !legacy_key->empty()) ||
                           (legacy_tok && !legacy_tok->empty());
         if (legacy_key) wipe(*legacy_key);
         if (legacy_tok) wipe(*legacy_tok);
-        if (!has_legacy) return true;
+        if (!has_legacy) return LegacyBind::Matches;
         auto bound = get("leg_srv");
-        if (!bound && last_error_ != ESP_OK && last_error_ != ESP_ERR_NVS_NOT_FOUND)
-            return false;
+        if (!bound && read_failed()) return LegacyBind::StorageError;
         if (bound && !bound->empty()) {
             bool matches = *bound == url;
             wipe(*bound);
-            return matches;
+            return matches ? LegacyBind::Matches : LegacyBind::Mismatch;
         }
         if (bound) wipe(*bound);
         set("leg_srv", url);
-        return last_error_ == ESP_OK;
+        return last_error_ == ESP_OK ? LegacyBind::Matches : LegacyBind::StorageError;
     }
 
     bool migrate_legacy_identity(size_t slot, std::string_view target_url) {
@@ -1185,11 +1185,13 @@ private:
         size_t previous_slot = active_server_slot_;
         for (auto &entry : servers_) wipe(entry.url);
         servers_.clear();
+        bool server_read_failed = false;
         if (from_storage) {
             auto current = storage_.get("server");
             if (current) {
                 active_server_url_ = std::move(*current);
             } else {
+                server_read_failed = storage_.read_failed();
                 active_server_url_.clear();
             }
             active_server_saved_ = true;
@@ -1213,9 +1215,14 @@ private:
             servers_.push_back(std::move(entry));
         }
         refresh_server_menu_labels();
-        if (active_server_slot_ != 0u) {
-            bool legacy_matches = storage_.bind_legacy_identity(active_server_url_);
-            bool migrated = !legacy_matches ||
+        if (server_read_failed) {
+            // Transient read failure on `server` at boot: preserve all stored credentials
+            // untouched and fail closed with an ephemeral identity so App::begin() cannot
+            // pair a later reread of `server` with another gateway's legacy credentials.
+            app.set_identity_keys("", "");
+        } else if (active_server_slot_ != 0u) {
+            auto bind = storage_.bind_legacy_identity(active_server_url_);
+            bool migrated = bind != HermesStorage::LegacyBind::Matches ||
                             storage_.migrate_legacy_identity(active_server_slot_, active_server_url_);
             if (migrated) {
                 char key_name[12], tok_name[12];
@@ -1229,15 +1236,18 @@ private:
                 app.set_identity_keys("device_key", "token");
             }
         } else if (from_storage) {
-            bool legacy_matches = storage_.bind_legacy_identity(active_server_url_);
-            if (!legacy_matches) {
-                // Active unslotted URL differs from the gateway that owns legacy credentials:
-                // erase legacy credentials before begin(), or fall back to an ephemeral key.
+            auto bind = storage_.bind_legacy_identity(active_server_url_);
+            if (bind == HermesStorage::LegacyBind::Mismatch) {
+                // Confirmed mismatch: active unslotted URL differs from the gateway that owns
+                // legacy credentials; erase them before begin(), or fall back to ephemeral.
                 if (storage_.erase_legacy_identity()) {
                     app.set_identity_keys("device_key", "token");
                 } else {
                     app.set_identity_keys("", "");
                 }
+            } else if (bind == HermesStorage::LegacyBind::StorageError) {
+                // Transient storage failure: preserve existing credentials and fail closed.
+                app.set_identity_keys("", "");
             } else {
                 app.set_identity_keys("device_key", "token");
             }
@@ -1807,7 +1817,7 @@ private:
                         return false;
                     }
                 }
-                if (!active_server_url_.empty()) (void)storage_.bind_legacy_identity(active_server_url_);
+                if (!active_server_url_.empty()) (void)storage_.ensure_legacy_bound(active_server_url_);
                 bool saved = storage_.set_server_slot(slot, name, url);
                 wipe(url);
                 if (!saved) {

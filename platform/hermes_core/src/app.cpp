@@ -157,6 +157,7 @@ void App::load_identity() {
   key_.clear();
   std::fill(access_token_.begin(), access_token_.end(), '\0');
   access_token_.clear();
+  identity_ephemeral_ = key_slot_.empty();
   std::string stored;
   bool key_read_failed = false;
   if (!key_slot_.empty() && hal_.storage) {
@@ -166,6 +167,7 @@ void App::load_identity() {
   if (key_read_failed) {
     // Preserve stored pairing key on transient read error; fail closed with an ephemeral key
     // and no access token instead of overwriting storage.
+    identity_ephemeral_ = true;
     key_.assign(32, 0);
     hal_.system->random_bytes(key_.data(), key_.size());
     device_id_ = proto::device_id_for_key(key_.data(), key_.size());
@@ -184,7 +186,7 @@ void App::load_identity() {
   bool allow_default_token = token_slot_ == "token" &&
                              !profile_.default_server_url.empty() &&
                              server_url_ == profile_.default_server_url;
-  access_token_ = token_slot_.empty()
+  access_token_ = (identity_ephemeral_ || token_slot_.empty())
                       ? std::string()
                       : setting(token_slot_,
                                 allow_default_token ? profile_.default_access_token : std::string_view{});
@@ -196,7 +198,7 @@ void App::load_settings(bool load_server) {
   bool allow_default_token = token_slot_ == "token" &&
                              !profile_.default_server_url.empty() &&
                              server_url_ == profile_.default_server_url;
-  access_token_ = token_slot_.empty()
+  access_token_ = (identity_ephemeral_ || token_slot_.empty())
                       ? std::string()
                       : setting(token_slot_,
                                 allow_default_token ? profile_.default_access_token : std::string_view{});
@@ -1660,7 +1662,7 @@ std::string App::console(std::string_view raw) {
       update_model();
       return "@ok " + key;
     }
-    std::string storage_key = key == "token" ? token_slot_ : key;
+    std::string storage_key = key == "token" ? (identity_ephemeral_ ? std::string() : token_slot_) : key;
     if (storage_key.empty()) return "@error no storage";
     if (value.empty()) hal_.storage->erase(storage_key);
     else hal_.storage->set(storage_key, value);

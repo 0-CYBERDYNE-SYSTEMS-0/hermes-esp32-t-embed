@@ -534,7 +534,8 @@ int main() {
     saved["leg_srv"] = "wss://owner-a.example/gadget";
     read_error = ESP_ERR_INVALID_STATE;
     assert(!b_read.storage_.set_server_slot(1, "Overwrite", "wss://other.example/gadget"));
-    assert(!b_read.storage_.bind_legacy_identity("wss://attacker-b.example/gadget"));
+    assert(b_read.storage_.bind_legacy_identity("wss://attacker-b.example/gadget") ==
+           HermesStorage::LegacyBind::StorageError);
     read_error = 0;
     assert(saved["leg_srv"] == "wss://owner-a.example/gadget");
     assert(saved["srv1_key"] == orig_key_b64 && saved["srv1_tok"] == "keep-token");
@@ -578,8 +579,8 @@ int main() {
     assert(saved.find("device_key") == saved.end() && saved.find("token") == saved.end());
     assert(saved.find("leg_srv") == saved.end());
 
-    // Regression 8: Transient read failure during load_identity() preserves stored pairing key
-    // and uses an ephemeral identity without sending any token.
+    // Regression 8: Transient read failure during load_identity() preserves stored pairing key,
+    // uses an ephemeral identity without sending any token, and stays ephemeral across set volume.
     saved.clear();
     saved["server"] = "wss://readerr.example/gadget";
     saved["device_key"] = orig_key_b64;
@@ -590,12 +591,55 @@ int main() {
     hg::Hal h_rerr = t_rerr.hal();
     h_rerr.storage = &b_rerr.storage_;
     hg::App app_rerr(h_rerr, profile);
-    read_error = ESP_ERR_INVALID_STATE;
     app_rerr.begin();
+    read_error = ESP_ERR_INVALID_STATE;
+    app_rerr.set_server("wss://readerr.example/gadget", {}, "device_key", "token");
     read_error = 0;
     assert(saved["device_key"] == orig_key_b64 && saved["token"] == "readerr-token");
+    assert(app_rerr.console("set volume 55") == "@ok volume");
+    app_rerr.on_network(true);
+    t_rerr.clock += 1000;
+    app_rerr.tick();
+    app_rerr.on_transport_open();
+    assert(!t_rerr.sent.empty() && t_rerr.sent.back()["token"].as_string().empty());
     app_rerr.set_server("wss://readerr.example/gadget", {}, "device_key", "token");
     assert(saved["device_key"] == orig_key_b64);
+
+    // Regression 8b: Transient boot read error on `server` or write error on `leg_srv`
+    // preserves legacy credentials untouched and fails closed with an ephemeral key.
+    saved.clear();
+    saved["server"] = "wss://boot-b.example/gadget";
+    saved["device_key"] = orig_key_b64;
+    saved["token"] = "boot-a-token";
+    saved["leg_srv"] = "wss://boot-a.example/gadget";
+    Board b_booterr;
+    assert(b_booterr.storage_.initialize());
+    TrackingTransport t_booterr;
+    hg::Hal h_booterr = t_booterr.hal();
+    h_booterr.storage = &b_booterr.storage_;
+    hg::App app_booterr(h_booterr, profile);
+    read_error = ESP_ERR_INVALID_STATE;
+    b_booterr.load_servers(app_booterr, true);
+    read_error = 0;
+    app_booterr.begin();
+    assert(saved["device_key"] == orig_key_b64 && saved["token"] == "boot-a-token");
+    app_booterr.on_network(true);
+    t_booterr.clock += 1000;
+    app_booterr.tick();
+    app_booterr.on_transport_open();
+    assert(t_booterr.sent.back()["token"].as_string().empty());
+    // Unslotted boot with write failure while binding leg_srv preserves legacy creds too:
+    saved.erase("leg_srv");
+    Board b_werr;
+    assert(b_werr.storage_.initialize());
+    TrackingTransport t_werr;
+    hg::Hal h_werr = t_werr.hal();
+    h_werr.storage = &b_werr.storage_;
+    hg::App app_werr(h_werr, profile);
+    write_error = ESP_ERR_INVALID_STATE;
+    b_werr.load_servers(app_werr, true);
+    write_error = 0;
+    assert(saved["device_key"] == orig_key_b64 && saved["token"] == "boot-a-token");
 
     // Regression 9: Failed legacy binding during select_server_slot() does NOT persist server=B,
     // preventing B from claiming A's unbound legacy credentials on reboot.

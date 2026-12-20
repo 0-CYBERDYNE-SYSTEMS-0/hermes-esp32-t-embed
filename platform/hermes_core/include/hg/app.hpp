@@ -221,6 +221,7 @@ class App {
   std::vector<uint8_t> key_;
   std::string key_slot_ = "device_key";
   std::string token_slot_ = "token";
+  bool identity_ephemeral_ = false;
   std::string device_id_;
   std::string name_;
   std::string server_url_;
