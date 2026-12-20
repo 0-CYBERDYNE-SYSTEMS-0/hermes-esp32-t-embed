@@ -816,6 +816,32 @@ int main() {
     assert(saved["server"] == "wss://owner-c.example/gadget");
     assert(saved.find("device_key") == saved.end() && saved.find("token") == saved.end());
     assert(saved.find("leg_srv") == saved.end());
+
+    // Regression 13: Corrupt/unreadable slot B on boot must NOT treat B as an unslotted mismatch
+    // and erase A's legacy credentials; indeterminate console server save disables set token.
+    saved.clear();
+    saved["server"] = "wss://slot-b.example/gadget";
+    saved["srv1"] = "corrupt-slot-b-record";
+    saved["device_key"] = orig_key_b64;
+    saved["token"] = "owner-a-tok";
+    saved["leg_srv"] = "wss://owner-a.example/gadget";
+    Board b_sloterr;
+    assert(b_sloterr.storage_.initialize());
+    TrackingTransport t_sloterr;
+    hg::Hal h_sloterr = t_sloterr.hal();
+    h_sloterr.storage = &b_sloterr.storage_;
+    hg::App app_sloterr(h_sloterr, profile);
+    b_sloterr.load_servers(app_sloterr, true);
+    app_sloterr.begin();
+    assert(app_sloterr.identity_ephemeral());
+    assert(saved["device_key"] == orig_key_b64 && saved["token"] == "owner-a-tok");
+    // Indeterminate console set server disables legacy token writes:
+    write_error = ESP_ERR_INVALID_STATE;
+    assert(app_sloterr.console("set server wss://indet.example/gadget") ==
+           "@error failed to save server");
+    write_error = 0;
+    assert(app_sloterr.identity_ephemeral());
+    assert(app_sloterr.console("set token leaked-tok") == "@error no storage");
 }
 '''
         with tempfile.TemporaryDirectory() as tmp:

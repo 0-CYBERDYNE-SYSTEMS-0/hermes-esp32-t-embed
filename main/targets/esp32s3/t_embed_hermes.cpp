@@ -1267,10 +1267,14 @@ private:
         }
         std::string active_name;
         uint8_t active_gen = 0;
+        bool slot_read_failed = false;
         for (size_t slot = 1; slot <= HermesStorage::kMaxServers; ++slot) {
             std::string name, url;
             uint8_t gen = 0;
-            if (!storage_.get_server_slot(slot, name, url, gen)) continue;
+            if (!storage_.get_server_slot(slot, name, url, gen)) {
+                if (storage_.read_failed()) slot_read_failed = true;
+                continue;
+            }
             ServerSlot entry;
             entry.slot = static_cast<unsigned>(slot);
             entry.identity_gen = gen;
@@ -1284,11 +1288,18 @@ private:
             servers_.push_back(std::move(entry));
         }
         refresh_server_menu_labels();
-        if (server_read_failed) {
-            // Transient read failure on `server` at boot: preserve all stored credentials
-            // untouched and fail closed with an ephemeral identity so App::begin() cannot
-            // pair a later reread of `server` with another gateway's legacy credentials.
-            app.set_identity_keys("", "");
+        if (server_read_failed || (active_server_slot_ == 0u && slot_read_failed)) {
+            // Transient read or parse failure on `server` or a server slot: preserve all stored
+            // credentials untouched and fail closed with an ephemeral identity so an unreadable
+            // slot cannot be mistaken for an unslotted gateway mismatch.
+            if (from_storage) {
+                app.set_identity_keys("", "");
+            } else {
+                active_server_saved_ = false;
+                audio_.abort();
+                clear_prompt_guard();
+                app.set_server(active_server_url_, {}, "", "");
+            }
         } else if (active_server_slot_ != 0u) {
             auto bind = HermesStorage::LegacyBind::Mismatch;
             bool migrated = true;
