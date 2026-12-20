@@ -679,6 +679,51 @@ int main() {
         if (nvs_ops[i] == "erase:leg_srv") leg_er_idx = i;
     }
     assert(tok_er_idx < leg_er_idx);
+
+    // Regression 10: Transient read failure during App::begin() load_settings() does NOT
+    // substitute profile.default_server_url with another gateway's identity slots, and
+    // selecting a newly-added slot for legacy gateway A migrates A's pairing live.
+    saved.clear();
+    saved["server"] = "wss://slot-1.example/gadget";
+    saved["srv1"] = "Slot One\nwss://slot-1.example/gadget\n0";
+    saved["srv1_key"] = orig_key_b64;
+    saved["srv1_tok"] = "slot1-secret";
+    Board b_def;
+    assert(b_def.storage_.initialize());
+    TrackingTransport t_def;
+    hg::Hal h_def = t_def.hal();
+    h_def.storage = &b_def.storage_;
+    hg::App app_def(h_def, tok_profile);
+    b_def.load_servers(app_def, true);
+    read_error = ESP_ERR_INVALID_STATE;
+    app_def.begin();
+    read_error = 0;
+    app_def.on_network(true);
+    t_def.clock += 1000;
+    app_def.tick();
+    assert(t_def.connected_urls.empty());  // did not fall back to default_server_url
+
+    // Live migration: legacy A -> select B -> add slot for A -> select A live migrates A's creds.
+    saved.clear();
+    saved["server"] = "wss://legacy-live-a.example/gadget";
+    saved["device_key"] = orig_key_b64;
+    saved["token"] = "live-a-tok";
+    Board b_live;
+    assert(b_live.storage_.initialize());
+    TrackingTransport t_live;
+    hg::Hal h_live = t_live.hal();
+    h_live.storage = &b_live.storage_;
+    hg::App app_live(h_live, profile);
+    b_live.load_servers(app_live, true);
+    app_live.begin();
+    assert(b_live.storage_.set_server_slot(1, "Host B", "wss://live-b.example/gadget"));
+    b_live.load_servers(app_live, false);
+    assert(b_live.select_server_slot(app_live, 0, true));  // switch to B
+    assert(b_live.storage_.set_server_slot(2, "Host A", "wss://legacy-live-a.example/gadget"));
+    b_live.load_servers(app_live, false);
+    assert(b_live.select_server_slot(app_live, 1, true));  // switch live to slot 2 (A)
+    assert(saved["srv2_key"] == orig_key_b64 && saved["srv2_tok"] == "live-a-tok");
+    assert(saved.find("device_key") == saved.end() && saved.find("leg_srv") == saved.end());
 }
 '''
         with tempfile.TemporaryDirectory() as tmp:

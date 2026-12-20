@@ -194,7 +194,24 @@ void App::load_identity() {
 
 void App::load_settings(bool load_server) {
   name_ = setting("name", profile_.default_name);
-  if (load_server) server_url_ = setting("server", profile_.default_server_url);
+  if (load_server) {
+    if (hal_.storage) {
+      if (auto v = hal_.storage->get("server")) {
+        server_url_ = std::move(*v);
+      } else if (hal_.storage->read_failed()) {
+        // Fail closed on transient `server` read failure instead of falling back to
+        // profile_.default_server_url while retaining another gateway's identity slots.
+        server_url_.clear();
+        key_slot_.clear();
+        token_slot_.clear();
+        identity_ephemeral_ = true;
+      } else {
+        server_url_ = profile_.default_server_url;
+      }
+    } else {
+      server_url_ = profile_.default_server_url;
+    }
+  }
   bool allow_default_token = token_slot_ == "token" &&
                              !profile_.default_server_url.empty() &&
                              server_url_ == profile_.default_server_url;

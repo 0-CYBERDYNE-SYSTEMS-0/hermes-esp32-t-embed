@@ -1301,8 +1301,18 @@ private:
         active_server_url_ = target.url;
         audio_.abort();
         clear_prompt_guard();
+        bool migrated = true;
+        if (storage_.bind_legacy_identity(target.url) == HermesStorage::LegacyBind::Matches) {
+            migrated = storage_.migrate_legacy_identity(target.slot, target.url);
+        }
         char key_name[12], tok_name[12];
-        HermesStorage::server_identity_keys(target.slot, target.identity_gen, key_name, tok_name);
+        if (migrated) {
+            HermesStorage::server_identity_keys(target.slot, target.identity_gen,
+                                                key_name, tok_name);
+        } else {
+            std::snprintf(key_name, sizeof(key_name), "device_key");
+            std::snprintf(tok_name, sizeof(tok_name), "token");
+        }
         app.set_server(target.url, target.name, key_name, tok_name);
         refresh_server_menu_labels();
         if (saved_ok) {
